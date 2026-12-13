@@ -68,4 +68,56 @@
     <string name="cd_sleep_timer">Set sleep timer</string>
     <string name="cd_chapters">Open chapter list</string>
     <string name="cd_more_options">More options</string>
+    <string name="cd_ai_study_companion">Open AI Study Companion</string>
+    <string name="cd_decrease_font">Decrease reading text size</string>
+    <string name="cd_increase_font">Increase reading text size</string>
+
+    <!-- AI Study & Reading Companion -->
+    <string name="studio_ai_ocr_title">AI Scanned PDF OCR &amp; Deep Cleanup</string>
+    <string name="studio_ai_ocr_subtitle">Uses AI Vision to read scanned image-only PDFs and intelligently strip watermarks, headers, footers, and page numbers.</string>
+    <string name="studio_reader_default_title">Default to Read-Along Companion</string>
+    <string name="studio_reader_default_subtitle">Open books directly in highlighted follow-along text mode for studying while listening.</string>
+    <string name="ai_companion_title">AI Study Companion</string>
+    <string name="ai_companion_subtitle">Audio lesson briefs, chapter Q&amp;A, and deep watermark cleanup</string>
+    <string name="ai_lesson_brief_tab">Audio Brief</string>
+    <string name="ai_ask_tab">Ask Tutor</string>
+    <string name="ai_deep_clean_tab">AI Clean</string>
+    <string name="ai_listen_brief">Listen to Lesson Brief</string>
+    <string name="ai_stop_brief">Stop Brief</string>
+    <string name="ai_generate_brief">Generate Audio Lesson Brief</string>
+    <string name="ai_deep_clean_action">AI Deep Clean This Chapter</string>
+    <string name="ai_ask_placeholder">Ask about a concept in this chapter...</string>
+
+    <!-- Authentication & Cloud Sync -->
+    <string name="auth_studio_badge">SONOS PDF · CLOUD STUDY STUDIO</string>
+    <string name="auth_subtitle">Sign in with Google to sync your study library, bookmarks, reading progress, and AI audio lesson briefs across devices.</string>
+    <string name="auth_feature_ocr_title">Scanned PDF AI OCR &amp; Cleanup</string>
+    <string name="auth_feature_ocr_body">Intelligently strips watermarks, headers, footers, and page numbers from study materials.</string>
+    <string name="auth_feature_audio_title">Read-Along &amp; Audio Lessons</string>
+    <string name="auth_feature_audio_body">Follow highlighted text while listening, or synthesize portable WAV audiobooks.</string>
+    <string name="auth_feature_cloud_title">Private Cloud Study Sync</string>
+    <string name="auth_feature_cloud_body">Your library metadata, bookmarks, and AI lesson briefs stay privately backed up to your Google account.</string>
+    <string name="auth_checking_session">Checking your Google session...</string>
+    <string name="auth_sign_in_google">Sign in with Google</string>
+    <string name="auth_signing_in">Signing in...</string>
+    <string name="auth_privacy_note">Your study library is strictly private to your signed-in Google account.</string>
+    <string name="cloud_account_title">Google Account &amp; Cloud Sync</string>
+    <string name="cloud_sync_live">Cloud Sync Active</string>
+    <string name="cloud_sync_loading">Connecting to Cloud...</string>
+    <string name="cloud_sync_error">Sync Attention Needed</string>
+    <string name="cloud_sync_now">Sync Library Now</string>
+    <string name="cloud_sign_out">Sign Out</string>
+    <string name="cloud_stat_books">Synced Books</string>
+    <string name="cloud_stat_bookmarks">Bookmarks</string>
+    <string name="cloud_stat_briefs">AI Briefs</string>
+
+    <!-- Hard-Copy Read-Along Companion -->
+    <string name="readalong_find_placeholder">Find words from your hard copy...</string>
+    <string name="readalong_chapters_search_hint">Search chapter or page number (e.g. 42)</string>
+    <string name="readalong_repeat_passage">Repeat</string>
+    <string name="readalong_pace_pause_label">Note Pause Between Paragraphs</string>
+    <string name="readalong_pace_pause_hint">Adds a brief breath after each paragraph so you can highlight or jot notes on your hard copy.</string>
+    <string name="cd_find_in_chapter">Find phrase from hard copy</string>
+    <string name="cd_repeat_passage">Repeat current paragraph</string>
+    <string name="cd_keep_screen_awake">Keep screen awake while reading along</string>
 </resources>

@@ -2,6 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <!-- Network for Firebase AI Logic (Scanned PDF Vision OCR & Study Companion) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- Background & lock-screen audiobook playback (Android 14/15/16 compliant) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />

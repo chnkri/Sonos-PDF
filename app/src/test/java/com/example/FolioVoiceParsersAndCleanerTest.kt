@@ -37,7 +37,7 @@ class FolioVoiceParsersAndCleanerTest {
         get() = ApplicationProvider.getApplicationContext()
 
     @Test
-    fun pdfParserExtractsProseAndStripsHeadersFootersPageNumbersAndRotatedWatermarks() {
+    fun pdfParserExtractsProseAndStripsHeadersFootersPageNumbersAndRotatedWatermarks() = runTest {
         PDFBoxResourceLoader.init(context)
         val pdfFile = File(context.cacheDir, "diagnostic_test.pdf")
         val coverFile = File(context.cacheDir, "diagnostic_pdf_cover.jpg")

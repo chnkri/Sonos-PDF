@@ -234,7 +234,7 @@ class AudiobookPlaybackService : Service() {
         val modeLabel = if (state.mode == PlaybackMode.AUDIO_FILE) "Audiobook WAV" else "Live Narration"
 
         return builder
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_notification_audio)
             .setContentTitle(state.bookTitle)
             .setContentText("$chapterTitle · $modeLabel")
             .setSubText(state.author)

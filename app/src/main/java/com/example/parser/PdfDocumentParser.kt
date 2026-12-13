@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
+import com.example.ai.GeminiStudyAssistant
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -13,6 +14,7 @@ import com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import com.tom_roush.pdfbox.text.TextPosition
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -133,7 +135,17 @@ private class SmartPdfTextStripper : PDFTextStripper() {
     }
 }
 
-class PdfDocumentParser(private val context: Context) {
+class PdfDocumentParser(
+    private val context: Context,
+    private val aiAssistant: GeminiStudyAssistant? = null
+) {
+    companion object {
+        private const val OCR_BATCH_PAGES = 3
+        private const val MAX_AI_OCR_PAGES = 60
+        private const val OCR_RENDER_WIDTH_PX = 1150
+        private const val MIN_WORDS_FOR_TEXT_PAGE = 12
+        private const val MAX_AUTO_AI_DEEP_CLEAN_CHAPTERS = 8
+    }
 
     @Volatile
     private var initialized = false
@@ -149,11 +161,12 @@ class PdfDocumentParser(private val context: Context) {
         }
     }
 
-    fun parse(
+    suspend fun parse(
         file: File,
         displayName: String,
         coverOutputFile: File,
         smartClean: Boolean = true,
+        aiOcrAndCleanup: Boolean = true,
         onProgress: ((String) -> Unit)? = null
     ): ParsedBook {
         ensureInitialized()
@@ -216,6 +229,36 @@ class PdfDocumentParser(private val context: Context) {
                     rawPages.add(pageText)
                 }
 
+                // Detect scanned / image-only pages where PDFBox yielded little or no selectable text
+                val lowTextIndices = rawPages.indices.filter { idx ->
+                    countMeaningfulWords(rawPages[idx]) < MIN_WORDS_FOR_TEXT_PAGE
+                }
+                val mostlyScanned = lowTextIndices.size >= (totalPages * 0.6).toInt().coerceAtLeast(1)
+                // Avoid running OCR on an image-only cover page of a normal text textbook
+                val scannedPageIndices = if (mostlyScanned || totalPages <= 2) {
+                    lowTextIndices
+                } else {
+                    lowTextIndices.filter { it > 0 }
+                }
+
+                var scannedPagesOcrCount = 0
+                if (scannedPageIndices.isNotEmpty()) {
+                    if (aiOcrAndCleanup && aiAssistant != null) {
+                        scannedPagesOcrCount = runScannedPageVisionOcr(
+                            file = file,
+                            rawPages = rawPages,
+                            scannedPageIndices = scannedPageIndices,
+                            allPagesScanned = lowTextIndices.size == totalPages,
+                            aiAssistant = aiAssistant,
+                            onProgress = onProgress
+                        )
+                    } else if (lowTextIndices.size == totalPages) {
+                        throw IllegalArgumentException(
+                            "This appears to be a scanned image-only PDF. Enable 'AI Scanned PDF OCR & Deep Cleanup' in Studio to convert scanned PDFs."
+                        )
+                    }
+                }
+
                 onProgress?.invoke("Cleaning watermarks, headers, footers & page numbers...")
                 val watermarkPagesSkipped = (stripper as? SmartPdfTextStripper)?.skippedWatermarkPages ?: 0
                 val cleanedResult = if (smartClean) {
@@ -243,7 +286,17 @@ class PdfDocumentParser(private val context: Context) {
                             .filter { it.isNotBlank() }
                             .joinToString("\n\n")
                         if (combinedText.isNotBlank()) {
-                            val sectionTitle = section.title.ifBlank { "Section ${idx + 1}" }
+                            val baseTitle = section.title.ifBlank { "Section ${idx + 1}" }
+                            val pageTag = if (section.startPage == section.endPage) {
+                                "p. ${section.startPage}"
+                            } else {
+                                "p. ${section.startPage}–${section.endPage}"
+                            }
+                            val sectionTitle = if (baseTitle.contains("p.", ignoreCase = true) || baseTitle.contains("page", ignoreCase = true)) {
+                                baseTitle
+                            } else {
+                                "$baseTitle ($pageTag)"
+                            }
                             chapters.addAll(
                                 TextCleaningUtils.splitOversizedChapter(
                                     title = sectionTitle,
@@ -292,11 +345,44 @@ class PdfDocumentParser(private val context: Context) {
 
                 if (chapters.isEmpty()) {
                     throw IllegalArgumentException(
-                        "No selectable text was found in this PDF. Scanned image-only PDFs without an OCR text layer cannot be converted yet."
+                        "No readable text could be extracted from this PDF. Verify your internet connection for AI Vision OCR on scanned pages."
                     )
                 }
 
-                val indexedChapters = chapters.mapIndexed { idx, ch -> ch.copy(index = idx) }
+                // For watermark-heavy short/medium study PDFs (when not already Vision OCR'd),
+                // run an automatic Gemini Deep Clean pass on each chapter to remove stubborn clutter.
+                val hasHeavyWatermarks = watermarkPagesSkipped > 0 || cleanedResult.stats.watermarksRemoved > 0
+                val shouldAutoDeepClean = aiOcrAndCleanup &&
+                    smartClean &&
+                    aiAssistant != null &&
+                    scannedPagesOcrCount == 0 &&
+                    hasHeavyWatermarks &&
+                    chapters.size <= MAX_AUTO_AI_DEEP_CLEAN_CHAPTERS
+
+                val finalChapters = if (shouldAutoDeepClean) {
+                    chapters.mapIndexed { idx, chapter ->
+                        onProgress?.invoke("AI Deep Clean: polishing chapter ${idx + 1} of ${chapters.size}...")
+                        try {
+                            val aiCleaned = aiAssistant.deepCleanStudyText(chapter.content)
+                            val normalized = TextCleaningUtils.normalizePlainText(aiCleaned)
+                            val words = TextCleaningUtils.countWords(normalized)
+                            if (words >= (chapter.wordCount * 0.35).toInt().coerceAtLeast(10)) {
+                                chapter.copy(content = normalized, wordCount = words)
+                            } else {
+                                chapter
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            // Keep already-cleaned local Study Smart Cleanup text if offline
+                            chapter
+                        }
+                    }
+                } else {
+                    chapters
+                }
+
+                val indexedChapters = finalChapters.mapIndexed { idx, ch -> ch.copy(index = idx) }
                 val totalWords = indexedChapters.sumOf { it.wordCount }
                 return ParsedBook(
                     title = title,
@@ -307,12 +393,113 @@ class PdfDocumentParser(private val context: Context) {
                     totalWords = totalWords,
                     estimatedDurationSec = TextCleaningUtils.estimateDurationSeconds(totalWords),
                     fileSizeBytes = file.length(),
-                    cleanupStats = cleanedResult.stats
+                    cleanupStats = cleanedResult.stats,
+                    scannedPagesOcrCount = scannedPagesOcrCount
                 )
             }
         } finally {
             scratchDir.deleteRecursively()
         }
+    }
+
+    private fun countMeaningfulWords(text: String): Int {
+        if (text.isBlank()) return 0
+        var count = 0
+        for (token in text.split(Regex("\\s+"))) {
+            if (token.count { it.isLetter() } >= 2) {
+                count++
+            }
+        }
+        return count
+    }
+
+    /**
+     * Renders scanned PDF pages in small memory-safe batches via Android's built-in PdfRenderer
+     * and sends each batch to Gemini Vision so OCR and visual watermark/header/footer removal
+     * happen in one intelligent pass. Every bitmap is recycled immediately after its batch.
+     */
+    private suspend fun runScannedPageVisionOcr(
+        file: File,
+        rawPages: MutableList<String>,
+        scannedPageIndices: List<Int>,
+        allPagesScanned: Boolean,
+        aiAssistant: GeminiStudyAssistant,
+        onProgress: ((String) -> Unit)?
+    ): Int {
+        val targetIndices = scannedPageIndices.take(MAX_AI_OCR_PAGES)
+        var succeededPages = 0
+        var firstError: Throwable? = null
+
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                val batches = targetIndices.chunked(OCR_BATCH_PAGES)
+                var processedSoFar = 0
+
+                for (batch in batches) {
+                    val startNum = processedSoFar + 1
+                    val endNum = (processedSoFar + batch.size).coerceAtMost(targetIndices.size)
+                    onProgress?.invoke(
+                        "AI Vision OCR: reading scanned pages $startNum–$endNum of ${targetIndices.size} (ignoring watermarks)..."
+                    )
+
+                    val bitmaps = mutableListOf<Bitmap>()
+                    try {
+                        for (pageIdx in batch) {
+                            if (pageIdx !in 0 until renderer.pageCount) continue
+                            renderer.openPage(pageIdx).use { page ->
+                                val scale = OCR_RENDER_WIDTH_PX.toFloat() / page.width.coerceAtLeast(1)
+                                val targetW = OCR_RENDER_WIDTH_PX
+                                val targetH = (page.height * scale).toInt().coerceIn(480, 1900)
+                                val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565)
+                                val canvas = Canvas(bmp)
+                                canvas.drawColor(Color.WHITE)
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                bitmaps.add(bmp)
+                            }
+                        }
+
+                        if (bitmaps.isNotEmpty()) {
+                            val ocrText = aiAssistant.extractCleanTextFromScannedPages(bitmaps)
+                            if (ocrText.isNotBlank()) {
+                                val perPageTexts = GeminiStudyAssistant.splitOcrBatchIntoPages(ocrText, batch.size)
+                                for (i in batch.indices) {
+                                    rawPages[batch[i]] = perPageTexts.getOrElse(i) { "" }
+                                }
+                                succeededPages += batch.size
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: OutOfMemoryError) {
+                        System.gc()
+                        if (firstError == null) firstError = e
+                        break
+                    } catch (e: Throwable) {
+                        if (firstError == null) firstError = e
+                        if (allPagesScanned && succeededPages == 0) {
+                            throw IllegalStateException(
+                                "AI Vision OCR failed on scanned PDF: ${e.message ?: "Check internet connection and try again."}",
+                                e
+                            )
+                        }
+                    } finally {
+                        bitmaps.forEach { bmp ->
+                            if (!bmp.isRecycled) bmp.recycle()
+                        }
+                        bitmaps.clear()
+                    }
+                    processedSoFar += batch.size
+                }
+            }
+        }
+
+        if (allPagesScanned && succeededPages == 0 && firstError != null) {
+            throw IllegalStateException(
+                "AI Vision OCR failed on scanned PDF: ${firstError.message ?: "Check internet connection and try again."}",
+                firstError
+            )
+        }
+        return succeededPages
     }
 
     private data class OutlineSection(val title: String, val startPage: Int, val endPage: Int)
@@ -361,14 +548,15 @@ class PdfDocumentParser(private val context: Context) {
         startPage: Int,
         endPage: Int
     ): String {
+        val pageTag = if (startPage == endPage) "p. $startPage" else "p. $startPage–$endPage"
         val firstLine = text.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
         if (firstLine.length in 3..64 && !firstLine.endsWith(".") && !firstLine.endsWith(",")) {
-            return firstLine
+            return "$firstLine ($pageTag)"
         }
         return if (startPage == endPage) {
             "Page $startPage"
         } else {
-            "Part $chapterNum (Pages $startPage–$endPage)"
+            "Part $chapterNum ($pageTag)"
         }
     }
 

@@ -74,6 +74,10 @@ class AudiobookRepository(
         dao.updateChapterAudio(chapterId, audioFilePath, durationMs)
     }
 
+    suspend fun updateChapterContent(chapterId: Long, content: String, wordCount: Int) {
+        dao.updateChapterContent(chapterId, content, wordCount)
+    }
+
     suspend fun addBookmark(bookmark: BookmarkEntity): Long = dao.insertBookmark(bookmark)
 
     suspend fun deleteBookmark(bookmarkId: Long) = dao.deleteBookmarkById(bookmarkId)

@@ -17,6 +17,9 @@ data class StudioSettings(
     val speechRate: Float = 1.0f,
     val pitch: Float = 1.0f,
     val smartCleanupEnabled: Boolean = true,
+    val aiStudyCleanupEnabled: Boolean = true,
+    val readerModeDefault: Boolean = false,
+    val readerFontScale: Float = 1.0f,
     val darkTheme: Boolean = true,
     val themePaletteId: String = com.example.ui.theme.AppThemePalette.DEFAULT.id,
     val lastActiveBookId: Long = -1L,
@@ -35,6 +38,9 @@ class StudioPreferences(private val context: Context) {
         val SPEECH_RATE = floatPreferencesKey("speech_rate")
         val PITCH = floatPreferencesKey("pitch")
         val SMART_CLEANUP = booleanPreferencesKey("smart_cleanup_enabled")
+        val AI_STUDY_CLEANUP = booleanPreferencesKey("ai_study_cleanup_enabled")
+        val READER_MODE_DEFAULT = booleanPreferencesKey("reader_mode_default")
+        val READER_FONT_SCALE = floatPreferencesKey("reader_font_scale")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
         val THEME_PALETTE = stringPreferencesKey("theme_palette_id")
         val LAST_ACTIVE_BOOK_ID = androidx.datastore.preferences.core.longPreferencesKey("last_active_book_id")
@@ -48,6 +54,9 @@ class StudioPreferences(private val context: Context) {
             speechRate = (prefs[Keys.SPEECH_RATE] ?: 1.0f).coerceIn(0.5f, 2.0f),
             pitch = (prefs[Keys.PITCH] ?: 1.0f).coerceIn(0.6f, 1.5f),
             smartCleanupEnabled = prefs[Keys.SMART_CLEANUP] ?: true,
+            aiStudyCleanupEnabled = prefs[Keys.AI_STUDY_CLEANUP] ?: true,
+            readerModeDefault = prefs[Keys.READER_MODE_DEFAULT] ?: false,
+            readerFontScale = (prefs[Keys.READER_FONT_SCALE] ?: 1.0f).coerceIn(0.8f, 1.6f),
             darkTheme = prefs[Keys.DARK_THEME] ?: true,
             themePaletteId = prefs[Keys.THEME_PALETTE] ?: com.example.ui.theme.AppThemePalette.DEFAULT.id,
             lastActiveBookId = prefs[Keys.LAST_ACTIVE_BOOK_ID] ?: -1L,
@@ -96,6 +105,24 @@ class StudioPreferences(private val context: Context) {
     suspend fun setSmartCleanupEnabled(enabled: Boolean) {
         context.studioDataStore.edit { prefs ->
             prefs[Keys.SMART_CLEANUP] = enabled
+        }
+    }
+
+    suspend fun setAiStudyCleanupEnabled(enabled: Boolean) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.AI_STUDY_CLEANUP] = enabled
+        }
+    }
+
+    suspend fun setReaderModeDefault(enabled: Boolean) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.READER_MODE_DEFAULT] = enabled
+        }
+    }
+
+    suspend fun setReaderFontScale(scale: Float) {
+        context.studioDataStore.edit { prefs ->
+            prefs[Keys.READER_FONT_SCALE] = scale.coerceIn(0.8f, 1.6f)
         }
     }
 

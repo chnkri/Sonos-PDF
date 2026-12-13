@@ -29,7 +29,8 @@ data class ParsedBook(
     val totalWords: Int,
     val estimatedDurationSec: Int,
     val fileSizeBytes: Long,
-    val cleanupStats: CleanupStats = CleanupStats()
+    val cleanupStats: CleanupStats = CleanupStats(),
+    val scannedPagesOcrCount: Int = 0
 )
 
 object TextCleaningUtils {

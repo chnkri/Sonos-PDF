@@ -27,9 +27,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DownloadForOffline
@@ -37,8 +42,11 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SettingsVoice
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -73,6 +81,10 @@ import com.example.R
 import com.example.audio.TtsStatusState
 import com.example.audio.TtsVoiceOption
 import com.example.data.StudioSettings
+import com.example.firebase.CloudBook
+import com.example.firebase.CloudBookmark
+import com.example.firebase.CloudLessonBrief
+import com.example.firebase.CloudUiState
 import com.example.ui.components.ThemeSwatchGrid
 import com.example.ui.components.neonStudioBorderBrush
 import com.example.ui.components.nocturneStudioBackdrop
@@ -87,6 +99,13 @@ fun VoicesScreen(
     activePalette: AppThemePalette,
     ttsStatus: TtsStatusState,
     hasMiniPlayer: Boolean,
+    userName: String,
+    userEmail: String?,
+    cloudBooksState: CloudUiState<List<CloudBook>>,
+    cloudBookmarksState: CloudUiState<List<CloudBookmark>>,
+    cloudLessonBriefsState: CloudUiState<List<CloudLessonBrief>>,
+    onSyncLibraryNow: () -> Unit,
+    onSignOut: () -> Unit,
     onSelectEngine: (String) -> Unit,
     onSelectVoice: (String) -> Unit,
     onPreviewVoice: (String, String) -> Unit,
@@ -171,6 +190,19 @@ fun VoicesScreen(
                         )
                     )
                 }
+            }
+
+            // Google Account & Real-Time Cloud Sync Card
+            item {
+                CloudAccountSyncCard(
+                    userName = userName,
+                    userEmail = userEmail,
+                    cloudBooksState = cloudBooksState,
+                    cloudBookmarksState = cloudBookmarksState,
+                    cloudLessonBriefsState = cloudLessonBriefsState,
+                    onSyncLibraryNow = onSyncLibraryNow,
+                    onSignOut = onSignOut
+                )
             }
 
             // In-App Theme & Appearance Customization Studio Card
@@ -789,6 +821,251 @@ private fun VoiceOptionCard(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun CloudAccountSyncCard(
+    userName: String,
+    userEmail: String?,
+    cloudBooksState: CloudUiState<List<CloudBook>>,
+    cloudBookmarksState: CloudUiState<List<CloudBookmark>>,
+    cloudLessonBriefsState: CloudUiState<List<CloudLessonBrief>>,
+    onSyncLibraryNow: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    val accents = LocalStudioAccents.current
+    val scheme = MaterialTheme.colorScheme
+
+    val isLoading = cloudBooksState is CloudUiState.Loading ||
+        cloudBookmarksState is CloudUiState.Loading ||
+        cloudLessonBriefsState is CloudUiState.Loading
+    val syncError = (cloudBooksState as? CloudUiState.Error)?.message
+        ?: (cloudBookmarksState as? CloudUiState.Error)?.message
+        ?: (cloudLessonBriefsState as? CloudUiState.Error)?.message
+
+    val booksCount = (cloudBooksState as? CloudUiState.Success)?.data?.size
+    val bookmarksCount = (cloudBookmarksState as? CloudUiState.Success)?.data?.size
+    val briefsCount = (cloudLessonBriefsState as? CloudUiState.Success)?.data?.size
+
+    val statusColor = when {
+        syncError != null -> scheme.error
+        isLoading -> scheme.tertiary
+        else -> accents.successAccent
+    }
+    val statusLabel = when {
+        syncError != null -> stringResource(R.string.cloud_sync_error)
+        isLoading -> stringResource(R.string.cloud_sync_loading)
+        else -> stringResource(R.string.cloud_sync_live)
+    }
+
+    Card(
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(containerColor = scheme.surface),
+        border = BorderStroke(1.dp, neonStudioBorderBrush()),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("cloud_account_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Surface(
+                        color = scheme.primary.copy(alpha = 0.16f),
+                        shape = CircleShape,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Filled.AccountCircle,
+                                contentDescription = stringResource(R.string.cloud_account_title),
+                                tint = scheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = userName,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!userEmail.isNullOrBlank()) {
+                            Text(
+                                text = userEmail,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = scheme.onSurfaceVariant
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.width(8.dp))
+
+                Surface(
+                    color = statusColor.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, statusColor.copy(alpha = 0.5f)),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        if (isLoading) {
+                            CircularProgressIndicator(
+                                color = statusColor,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = if (syncError != null) Icons.Filled.CloudOff else Icons.Filled.CloudDone,
+                                contentDescription = null,
+                                tint = statusColor,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                        Text(
+                            text = statusLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                color = statusColor,
+                                fontWeight = FontWeight.Bold
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Live Firestore sync counters
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CloudStatPill(
+                    label = stringResource(R.string.cloud_stat_books),
+                    value = booksCount?.toString() ?: "—",
+                    modifier = Modifier.weight(1f)
+                )
+                CloudStatPill(
+                    label = stringResource(R.string.cloud_stat_bookmarks),
+                    value = bookmarksCount?.toString() ?: "—",
+                    modifier = Modifier.weight(1f)
+                )
+                CloudStatPill(
+                    label = stringResource(R.string.cloud_stat_briefs),
+                    value = briefsCount?.toString() ?: "—",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            if (syncError != null) {
+                Text(
+                    text = syncError,
+                    style = MaterialTheme.typography.bodySmall.copy(color = scheme.error)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onSyncLibraryNow,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = scheme.primary,
+                        contentColor = scheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("cloud_sync_now_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CloudSync,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(R.string.cloud_sync_now),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onSignOut,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, scheme.outline),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("sign_out_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Logout,
+                        contentDescription = stringResource(R.string.cloud_sign_out),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(text = stringResource(R.string.cloud_sign_out))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudStatPill(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        color = scheme.surfaceVariant.copy(alpha = 0.6f),
+        border = BorderStroke(1.dp, scheme.outlineVariant),
+        shape = RoundedCornerShape(12.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.Bold,
+                    color = scheme.primary
+                )
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    color = scheme.onSurfaceVariant
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

@@ -54,6 +54,9 @@ interface AudiobookDao {
     @Query("UPDATE chapters SET audioFilePath = :audioFilePath, audioDurationMs = :durationMs WHERE id = :chapterId")
     suspend fun updateChapterAudio(chapterId: Long, audioFilePath: String?, durationMs: Long)
 
+    @Query("UPDATE chapters SET content = :content, wordCount = :wordCount WHERE id = :chapterId")
+    suspend fun updateChapterContent(chapterId: Long, content: String, wordCount: Int)
+
     @Query("SELECT * FROM bookmarks WHERE bookId = :bookId ORDER BY createdAt DESC")
     fun observeBookmarks(bookId: Long): Flow<List<BookmarkEntity>>
 

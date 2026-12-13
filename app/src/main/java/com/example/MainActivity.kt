@@ -45,8 +45,10 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,8 +59,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -66,10 +72,17 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.ai.configureAppCheck
+import com.example.audio.AudiobookAppContainer
 import com.example.data.BookEntity
+import com.example.data.StudioSettings
+import com.example.firebase.CloudSyncRepository
+import com.example.firebase.authStateFlow
+import com.example.firebase.signOutFromGoogle
 import com.example.ui.MainViewModel
 import com.example.ui.components.MiniPlayerBar
 import com.example.ui.components.ThemePickerBottomSheet
+import com.example.ui.screens.AuthScreen
 import com.example.ui.screens.BookDetailScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.PlayerScreen
@@ -77,6 +90,9 @@ import com.example.ui.screens.StudioScreen
 import com.example.ui.screens.VoicesScreen
 import com.example.ui.theme.AppThemePalette
 import com.example.ui.theme.FolioVoiceTheme
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.google.firebase.firestore.FirebaseFirestore
 import java.io.File
 
 private object Routes {
@@ -100,6 +116,7 @@ private data class TopLevelTab(
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
 
         // Optimized edge-to-edge + display cutout handling for flagship punch-hole AMOLED screens
         // (Samsung Galaxy S26 Ultra & OnePlus 12)
@@ -115,8 +132,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            val viewModel: MainViewModel = viewModel()
-            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            val preferences = remember { AudiobookAppContainer.getInstance(this@MainActivity).preferences }
+            val settings by preferences.settingsFlow.collectAsStateWithLifecycle(
+                initialValue = StudioSettings()
+            )
+            val currentUser by remember { Firebase.auth.authStateFlow() }
+                .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
 
             LaunchedEffect(settings.darkTheme) {
                 enableEdgeToEdge(
@@ -146,7 +167,39 @@ class MainActivity : ComponentActivity() {
                 darkTheme = settings.darkTheme,
                 palette = activePalette
             ) {
-                FolioVoiceApp(viewModel = viewModel)
+                val signedInUser = currentUser
+                if (signedInUser == null) {
+                    AuthScreen(
+                        onAuthSuccess = { /* authStateFlow updates currentUser reactively */ }
+                    )
+                } else {
+                    key(signedInUser.uid) {
+                        val viewModel: MainViewModel = viewModel(
+                            key = signedInUser.uid,
+                            factory = viewModelFactory {
+                                initializer {
+                                    val app = checkNotNull(
+                                        this[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]
+                                    )
+                                    val db = FirebaseFirestore.getInstance(
+                                        app.getString(R.string.firestore_database_id)
+                                    )
+                                    val displayName = signedInUser.displayName?.takeIf { it.isNotBlank() }
+                                        ?: signedInUser.email?.substringBefore("@")?.takeIf { it.isNotBlank() }
+                                        ?: "Sonos PDF Reader"
+                                    MainViewModel(
+                                        appContext = app.applicationContext,
+                                        cloudRepository = CloudSyncRepository(db),
+                                        currentUserId = signedInUser.uid,
+                                        currentUserName = displayName,
+                                        currentUserEmail = signedInUser.email
+                                    )
+                                }
+                            }
+                        )
+                        FolioVoiceApp(viewModel = viewModel)
+                    }
+                }
             }
         }
     }
@@ -162,15 +215,23 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun FolioVoiceApp(viewModel: MainViewModel) {
     val context = LocalContext.current
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val appScope = rememberCoroutineScope()
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
 
     val books by viewModel.books.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val cloudBooksState by viewModel.cloudBooksState.collectAsStateWithLifecycle()
+    val cloudBookmarksState by viewModel.cloudBookmarksState.collectAsStateWithLifecycle()
+    val cloudLessonBriefsState by viewModel.cloudLessonBriefsState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val synthesisState by viewModel.synthesisState.collectAsStateWithLifecycle()
     val ttsStatus by viewModel.ttsStatus.collectAsStateWithLifecycle()
     val importState by viewModel.importState.collectAsStateWithLifecycle()
+    val lessonBriefState by viewModel.lessonBriefState.collectAsStateWithLifecycle()
+    val studyQaState by viewModel.studyQaState.collectAsStateWithLifecycle()
+    val aiCleanChapterState by viewModel.aiCleanChapterState.collectAsStateWithLifecycle()
     val activePalette = remember(settings.themePaletteId) {
         AppThemePalette.fromId(settings.themePaletteId)
     }
@@ -431,6 +492,8 @@ private fun FolioVoiceApp(viewModel: MainViewModel) {
                                 synthesisState = synthesisState,
                                 hasMiniPlayer = showMiniPlayer,
                                 onToggleSmartCleanup = viewModel::setSmartCleanupEnabled,
+                                onToggleAiStudyCleanup = viewModel::setAiStudyCleanupEnabled,
+                                onToggleReaderModeDefault = viewModel::setReaderModeDefault,
                                 onOpenVoicesTab = { navigateTopLevel(Routes.VOICES) },
                                 onBuildAudiobook = { bookId ->
                                     ensureNotificationPermission()
@@ -453,6 +516,19 @@ private fun FolioVoiceApp(viewModel: MainViewModel) {
                                 activePalette = activePalette,
                                 ttsStatus = ttsStatus,
                                 hasMiniPlayer = showMiniPlayer,
+                                userName = viewModel.currentUserName,
+                                userEmail = viewModel.currentUserEmail,
+                                cloudBooksState = cloudBooksState,
+                                cloudBookmarksState = cloudBookmarksState,
+                                cloudLessonBriefsState = cloudLessonBriefsState,
+                                onSyncLibraryNow = viewModel::syncAllLocalBooksToCloud,
+                                onSignOut = {
+                                    signOutFromGoogle(
+                                        credentialManager = credentialManager,
+                                        scope = appScope,
+                                        onBeforeSignOut = { viewModel.prepareForSignOut() }
+                                    )
+                                },
                                 onSelectEngine = viewModel::selectTtsEngine,
                                 onSelectVoice = viewModel::selectVoice,
                                 onPreviewVoice = viewModel::previewVoice,
@@ -524,6 +600,11 @@ private fun FolioVoiceApp(viewModel: MainViewModel) {
                             PlayerScreen(
                                 playbackState = playbackState,
                                 ttsStatus = ttsStatus,
+                                defaultReaderMode = settings.readerModeDefault,
+                                readerFontScale = settings.readerFontScale,
+                                lessonBriefState = lessonBriefState,
+                                studyQaState = studyQaState,
+                                aiCleanChapterState = aiCleanChapterState,
                                 onBack = { navController.popBackStack() },
                                 onTogglePlayPause = {
                                     ensureNotificationPermission()
@@ -535,11 +616,19 @@ private fun FolioVoiceApp(viewModel: MainViewModel) {
                                 onNextChapter = viewModel::nextChapter,
                                 onSelectChapter = { idx -> viewModel.selectChapter(idx, autoPlay = true) },
                                 onJumpToParagraph = viewModel::jumpToParagraph,
+                                onRepeatParagraph = viewModel::repeatCurrentParagraph,
+                                onParagraphPauseChange = viewModel::setParagraphPauseMs,
                                 onSwitchMode = viewModel::switchPlaybackMode,
                                 onSpeechRateChange = viewModel::setSpeechRate,
                                 onSelectVoice = viewModel::selectVoice,
                                 onAddBookmark = { viewModel.addCurrentBookmark() },
-                                onSetSleepTimer = viewModel::setSleepTimerMinutes
+                                onSetSleepTimer = viewModel::setSleepTimerMinutes,
+                                onReaderFontScaleChange = viewModel::setReaderFontScale,
+                                onGenerateLessonBrief = viewModel::generateActiveChapterBrief,
+                                onAskChapterQuestion = viewModel::askActiveChapterQuestion,
+                                onAiDeepCleanChapter = viewModel::aiDeepCleanActiveChapter,
+                                onListenCompanionText = viewModel::listenToCompanionText,
+                                onStopCompanionSpeech = viewModel::stopCompanionSpeech
                             )
                         }
                     }

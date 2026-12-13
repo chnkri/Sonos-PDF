@@ -1,6 +1,7 @@
 package com.example.audio
 
 import android.content.Context
+import com.example.ai.GeminiStudyAssistant
 import com.example.data.AudiobookDatabase
 import com.example.data.AudiobookRepository
 import com.example.data.StudioPreferences
@@ -15,7 +16,8 @@ class AudiobookAppContainer private constructor(context: Context) {
     val database: AudiobookDatabase = AudiobookDatabase.getInstance(appContext)
     val repository: AudiobookRepository = AudiobookRepository(appContext, database.audiobookDao())
     val preferences: StudioPreferences = StudioPreferences(appContext)
-    val importManager: BookImportManager = BookImportManager(appContext)
+    val aiAssistant: GeminiStudyAssistant = GeminiStudyAssistant()
+    val importManager: BookImportManager = BookImportManager(appContext, aiAssistant)
     val audioEngine: AudiobookAudioEngine = AudiobookAudioEngine(appContext, repository, preferences)
 
     companion object {

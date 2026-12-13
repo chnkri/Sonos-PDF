@@ -22,6 +22,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.Download
@@ -81,6 +83,8 @@ fun StudioScreen(
     synthesisState: SynthesisProgressState,
     hasMiniPlayer: Boolean,
     onToggleSmartCleanup: (Boolean) -> Unit,
+    onToggleAiStudyCleanup: (Boolean) -> Unit,
+    onToggleReaderModeDefault: (Boolean) -> Unit,
     onOpenVoicesTab: () -> Unit,
     onBuildAudiobook: (Long) -> Unit,
     onCancelBuild: () -> Unit,
@@ -301,6 +305,130 @@ fun StudioScreen(
                                 checkedTrackColor = accents.highlightAccent
                             ),
                             modifier = Modifier.testTag("smart_cleanup_switch")
+                        )
+                    }
+                }
+            }
+
+            // AI Scanned PDF OCR & Deep Study Cleanup Setting Card
+            item {
+                Card(
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(containerColor = scheme.surface),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (settings.aiStudyCleanupEnabled) {
+                            scheme.primary.copy(alpha = 0.5f)
+                        } else {
+                            scheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            color = scheme.primary.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.size(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = scheme.primary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.studio_ai_ocr_title),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = stringResource(R.string.studio_ai_ocr_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = scheme.onSurfaceVariant
+                                )
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.aiStudyCleanupEnabled,
+                            onCheckedChange = onToggleAiStudyCleanup,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = scheme.onPrimary,
+                                checkedTrackColor = scheme.primary
+                            ),
+                            modifier = Modifier.testTag("ai_study_cleanup_switch")
+                        )
+                    }
+                }
+            }
+
+            // Default to Read-Along Companion Toggle Card
+            item {
+                Card(
+                    shape = MaterialTheme.shapes.medium,
+                    colors = CardDefaults.cardColors(containerColor = scheme.surface),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (settings.readerModeDefault) {
+                            accents.highlightAccent.copy(alpha = 0.45f)
+                        } else {
+                            scheme.outlineVariant
+                        }
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            color = scheme.tertiary.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.size(42.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                                    contentDescription = null,
+                                    tint = scheme.tertiary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.studio_reader_default_title),
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                            )
+                            Text(
+                                text = stringResource(R.string.studio_reader_default_subtitle),
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    color = scheme.onSurfaceVariant
+                                )
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = settings.readerModeDefault,
+                            onCheckedChange = onToggleReaderModeDefault,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = scheme.onTertiary,
+                                checkedTrackColor = scheme.tertiary
+                            ),
+                            modifier = Modifier.testTag("reader_mode_default_switch")
                         )
                     }
                 }

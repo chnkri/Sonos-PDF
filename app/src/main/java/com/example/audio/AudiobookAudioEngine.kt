@@ -63,6 +63,7 @@ data class PlaybackState(
     val durationMs: Long = 0L,
     val speechRate: Float = 1.0f,
     val pitch: Float = 1.0f,
+    val paragraphPauseMs: Long = 0L,
     val sleepTimerRemainingSec: Int? = null,
     val sleepAtEndOfChapter: Boolean = false,
     val errorMessage: String? = null
@@ -120,6 +121,7 @@ class AudiobookAudioEngine(
     private var voiceMap: Map<String, Voice> = emptyMap()
     private var mediaPlayer: MediaPlayer? = null
     private var progressTickerJob: Job? = null
+    private var paragraphPauseJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var synthesisJob: Job? = null
 
@@ -376,6 +378,43 @@ class AudiobookAudioEngine(
         tts.speak(sampleText, TextToSpeech.QUEUE_FLUSH, Bundle(), "preview_${UUID.randomUUID()}")
     }
 
+    /**
+     * Speaks an ad-hoc study companion passage (such as an AI Audio Lesson Brief or Q&A answer)
+     * using the user's selected narrator voice, speed, and pitch.
+     */
+    fun speakAdHocText(text: String) {
+        val tts = liveTts
+        if (tts == null || !_ttsStatus.value.isReady) {
+            _playbackState.update {
+                it.copy(errorMessage = "TTS engine is still initializing. Please try again in a moment.")
+            }
+            return
+        }
+        val clean = TextCleaningUtils.sanitizeForTts(text)
+        if (clean.isBlank()) return
+
+        if (_playbackState.value.isPlaying) {
+            pause()
+        }
+        requestAudioFocus()
+        voiceMap[currentVoiceName]?.let { runCatching { tts.voice = it } }
+        tts.setSpeechRate(currentSpeechRate)
+        tts.setPitch(currentPitch)
+
+        val chunks = TextCleaningUtils.splitIntoParagraphs(clean, maxChunkChars = 1200)
+            .ifEmpty { listOf(clean) }
+        chunks.forEachIndexed { idx, chunk ->
+            val mode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            tts.speak(chunk, mode, Bundle(), "brief_${idx}_${UUID.randomUUID()}")
+        }
+    }
+
+    fun stopAdHocSpeech() {
+        if (!_playbackState.value.isPlaying) {
+            liveTts?.stop()
+        }
+    }
+
     fun loadBook(
         book: BookEntity,
         chapters: List<ChapterEntity>,
@@ -488,9 +527,13 @@ class AudiobookAudioEngine(
         if (state.activeBookId != bookId || updatedChapters.isEmpty()) return
         val safeIdx = state.currentChapterIndex.coerceIn(0, updatedChapters.lastIndex)
         val chapter = updatedChapters[safeIdx]
+        val updatedParagraphs = TextCleaningUtils.splitIntoParagraphs(chapter.content)
+        val safeParaIdx = state.currentParagraphIndex.coerceIn(0, updatedParagraphs.lastIndex.coerceAtLeast(0))
         _playbackState.update {
             it.copy(
                 chapters = updatedChapters,
+                paragraphs = updatedParagraphs,
+                currentParagraphIndex = safeParaIdx,
                 durationMs = if (it.mode == PlaybackMode.AUDIO_FILE) chapter.audioDurationMs else it.durationMs
             )
         }
@@ -558,6 +601,7 @@ class AudiobookAudioEngine(
             }
             progressTickerJob?.cancel()
         } else {
+            paragraphPauseJob?.cancel()
             liveTts?.stop()
         }
         unregisterNoisyReceiver()
@@ -611,6 +655,20 @@ class AudiobookAudioEngine(
             )
         }
         play()
+    }
+
+    fun repeatCurrentParagraph() {
+        val state = _playbackState.value
+        if (state.mode == PlaybackMode.AUDIO_FILE) {
+            skipDeltaMs(-10_000L)
+        } else if (state.paragraphs.isNotEmpty()) {
+            jumpToParagraph(state.currentParagraphIndex)
+        }
+    }
+
+    fun setParagraphPauseMs(pauseMs: Long) {
+        val clamped = pauseMs.coerceIn(0L, 5_000L)
+        _playbackState.update { it.copy(paragraphPauseMs = clamped) }
     }
 
     fun selectChapter(chapterIndex: Int, autoPlay: Boolean = true) {
@@ -875,8 +933,21 @@ class AudiobookAudioEngine(
 
         val nextPara = state.currentParagraphIndex + 1
         if (nextPara < state.paragraphs.size) {
-            _playbackState.update { it.copy(currentParagraphIndex = nextPara) }
-            speakCurrentParagraph()
+            val pauseMs = state.paragraphPauseMs
+            if (pauseMs > 0L) {
+                paragraphPauseJob?.cancel()
+                paragraphPauseJob = scope.launch {
+                    delay(pauseMs)
+                    val latest = _playbackState.value
+                    if (latest.isPlaying && latest.mode == PlaybackMode.LIVE_TTS && latest.currentParagraphIndex == state.currentParagraphIndex) {
+                        _playbackState.update { it.copy(currentParagraphIndex = nextPara) }
+                        speakCurrentParagraph()
+                    }
+                }
+            } else {
+                _playbackState.update { it.copy(currentParagraphIndex = nextPara) }
+                speakCurrentParagraph()
+            }
         } else {
             onChapterPlaybackFinished()
         }
@@ -898,6 +969,7 @@ class AudiobookAudioEngine(
 
     private fun stopPlaybackInternal() {
         progressTickerJob?.cancel()
+        paragraphPauseJob?.cancel()
         releaseMediaPlayer()
         liveTts?.stop()
     }

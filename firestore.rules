@@ -1,0 +1,211 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Entity Validation Blueprints (Anti-Update-Gap) ---
+
+    function isValidUserProfile(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudBook(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+             data.author is string && data.author.size() >= 1 && data.author.size() <= 120 &&
+             data.format is string && data.format in ['PDF', 'EPUB', 'MOBI'] &&
+             data.totalWords is int && data.totalWords >= 0 && data.totalWords <= 5000000 &&
+             data.estimatedDurationSec is int && data.estimatedDurationSec >= 0 && data.estimatedDurationSec <= 50000000 &&
+             data.chapterCount is int && data.chapterCount >= 0 && data.chapterCount <= 10000 &&
+             data.currentChapterIndex is int && data.currentChapterIndex >= 0 && data.currentChapterIndex <= 10000 &&
+             data.currentParagraphIndex is int && data.currentParagraphIndex >= 0 && data.currentParagraphIndex <= 100000 &&
+             data.currentAudioPositionMs is int && data.currentAudioPositionMs >= 0 && data.currentAudioPositionMs <= 50000000000 &&
+             (!('headersFootersRemoved' in data) || (data.headersFootersRemoved is int && data.headersFootersRemoved >= 0 && data.headersFootersRemoved <= 1000000)) &&
+             (!('pageNumbersRemoved' in data) || (data.pageNumbersRemoved is int && data.pageNumbersRemoved >= 0 && data.pageNumbersRemoved <= 1000000)) &&
+             (!('watermarksRemoved' in data) || (data.watermarksRemoved is int && data.watermarksRemoved >= 0 && data.watermarksRemoved <= 1000000)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudBookmark(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.bookTitle is string && data.bookTitle.size() >= 1 && data.bookTitle.size() <= 200 &&
+             data.chapterIndex is int && data.chapterIndex >= 0 && data.chapterIndex <= 10000 &&
+             data.chapterTitle is string && data.chapterTitle.size() >= 1 && data.chapterTitle.size() <= 200 &&
+             data.paragraphIndex is int && data.paragraphIndex >= 0 && data.paragraphIndex <= 100000 &&
+             data.positionMs is int && data.positionMs >= 0 && data.positionMs <= 50000000000 &&
+             data.excerpt is string && data.excerpt.size() <= 300 &&
+             (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 500)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCloudLessonBrief(data, userId) {
+      return data.userId is string && data.userId == userId && data.userId == request.auth.uid &&
+             data.bookTitle is string && data.bookTitle.size() >= 1 && data.bookTitle.size() <= 200 &&
+             data.chapterTitle is string && data.chapterTitle.size() >= 1 && data.chapterTitle.size() <= 200 &&
+             data.listenSummary is string && data.listenSummary.size() >= 1 && data.listenSummary.size() <= 4000 &&
+             data.keyConcepts is list && data.keyConcepts.size() <= 12 &&
+             (data.keyConcepts.size() == 0 || data.keyConcepts[0] is string) &&
+             data.quickReviewQuestions is list && data.quickReviewQuestions.size() <= 10 &&
+             (data.quickReviewQuestions.size() == 0 || data.quickReviewQuestions[0] is string) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection Rules ---
+
+    // 1. User Profile (strictly owner-isolated to protect PII like email)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'email', 'createdAt', 'updatedAt']);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // 2. Cloud-Synced Books & Playback Progress
+      match /books/{bookId} {
+        allow get: if isOwner(userId) && isValidId(bookId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(bookId) &&
+                         isValidCloudBook(incoming(), userId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'author', 'format',
+                           'totalWords', 'estimatedDurationSec', 'chapterCount',
+                           'currentChapterIndex', 'currentParagraphIndex', 'currentAudioPositionMs',
+                           'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'author', 'format',
+                           'totalWords', 'estimatedDurationSec', 'chapterCount',
+                           'currentChapterIndex', 'currentParagraphIndex', 'currentAudioPositionMs',
+                           'headersFootersRemoved', 'pageNumbersRemoved', 'watermarksRemoved',
+                           'createdAt', 'updatedAt'
+                         ]);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(bookId) &&
+                         isValidCloudBook(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (
+                           // Action: Update reading/listening progress
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'currentChapterIndex', 'currentParagraphIndex', 'currentAudioPositionMs', 'updatedAt'
+                           ]) ||
+                           // Action: Refresh book metadata / cleanup stats on re-sync
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'title', 'author', 'format', 'totalWords', 'estimatedDurationSec', 'chapterCount',
+                             'currentChapterIndex', 'currentParagraphIndex', 'currentAudioPositionMs',
+                             'headersFootersRemoved', 'pageNumbersRemoved', 'watermarksRemoved', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(bookId);
+      }
+
+      // 3. Cloud-Synced Study Bookmarks
+      match /bookmarks/{bookmarkId} {
+        allow get: if isOwner(userId) && isValidId(bookmarkId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(bookmarkId) &&
+                         isValidCloudBookmark(incoming(), userId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'bookTitle', 'chapterIndex', 'chapterTitle',
+                           'paragraphIndex', 'positionMs', 'excerpt', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'bookTitle', 'chapterIndex', 'chapterTitle',
+                           'paragraphIndex', 'positionMs', 'excerpt', 'note', 'createdAt', 'updatedAt'
+                         ]);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(bookmarkId) &&
+                         isValidCloudBookmark(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['note', 'excerpt', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(bookmarkId);
+      }
+
+      // 4. Cloud-Synced AI Audio Lesson Briefs
+      match /lessonBriefs/{briefId} {
+        allow get: if isOwner(userId) && isValidId(briefId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(briefId) &&
+                         isValidCloudLessonBrief(incoming(), userId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'bookTitle', 'chapterTitle', 'listenSummary',
+                           'keyConcepts', 'quickReviewQuestions', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'bookTitle', 'chapterTitle', 'listenSummary',
+                           'keyConcepts', 'quickReviewQuestions', 'createdAt', 'updatedAt'
+                         ]);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(briefId) &&
+                         isValidCloudLessonBrief(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'listenSummary', 'keyConcepts', 'quickReviewQuestions', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(briefId);
+      }
+    }
+  }
+}

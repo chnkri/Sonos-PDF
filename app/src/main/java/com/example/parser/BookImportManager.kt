@@ -3,6 +3,7 @@ package com.example.parser
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.example.ai.GeminiStudyAssistant
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -12,15 +13,19 @@ import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
-class BookImportManager(private val context: Context) {
+class BookImportManager(
+    private val context: Context,
+    private val aiAssistant: GeminiStudyAssistant? = null
+) {
 
-    private val pdfParser = PdfDocumentParser(context)
+    private val pdfParser = PdfDocumentParser(context, aiAssistant)
     private val epubParser = EpubDocumentParser()
     private val mobiParser = MobiDocumentParser()
 
     suspend fun importFromUri(
         uri: Uri,
         smartClean: Boolean = true,
+        aiStudyCleanup: Boolean = true,
         onProgress: ((String) -> Unit)? = null
     ): ParsedBook = withContext(Dispatchers.IO) {
         cleanupStaleImportCaches()
@@ -38,7 +43,7 @@ class BookImportManager(private val context: Context) {
                 throw IllegalArgumentException("The selected file is empty.")
             }
 
-            parseFile(tempFile, displayName, smartClean, onProgress)
+            parseFile(tempFile, displayName, smartClean, aiStudyCleanup, onProgress)
         } finally {
             tempFile.delete()
         }
@@ -51,7 +56,7 @@ class BookImportManager(private val context: Context) {
         val sampleFile = File(context.cacheDir, "sample_around_the_world_in_80_days.epub")
         writeGenuineSampleEpub(sampleFile)
         try {
-            parseFile(sampleFile, "Around the World in Eighty Days.epub", smartClean, onProgress)
+            parseFile(sampleFile, "Around the World in Eighty Days.epub", smartClean, false, onProgress)
         } finally {
             sampleFile.delete()
         }
@@ -68,10 +73,11 @@ class BookImportManager(private val context: Context) {
         }
     }
 
-    private fun parseFile(
+    private suspend fun parseFile(
         file: File,
         displayName: String,
         smartClean: Boolean,
+        aiStudyCleanup: Boolean,
         onProgress: ((String) -> Unit)?
     ): ParsedBook {
         val format = detectFormat(file, displayName)
@@ -79,7 +85,7 @@ class BookImportManager(private val context: Context) {
         val coverOutput = File(coverDir, "cover_${UUID.randomUUID()}.jpg")
 
         val parsed = when (format) {
-            BookFormat.PDF -> pdfParser.parse(file, displayName, coverOutput, smartClean, onProgress)
+            BookFormat.PDF -> pdfParser.parse(file, displayName, coverOutput, smartClean, aiStudyCleanup, onProgress)
             BookFormat.EPUB -> epubParser.parse(file, displayName, coverOutput, smartClean, onProgress)
             BookFormat.MOBI -> mobiParser.parse(file, displayName, coverOutput, smartClean, onProgress)
         }

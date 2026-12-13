@@ -1,11 +1,12 @@
 package com.example.parser
 
-import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
+import org.w3c.dom.Document
+import org.w3c.dom.Element
 import java.io.File
 import java.io.InputStream
 import java.net.URLDecoder
 import java.util.zip.ZipFile
+import javax.xml.parsers.DocumentBuilderFactory
 
 class EpubDocumentParser {
 
@@ -44,49 +45,47 @@ class EpubDocumentParser {
             val spineIds = mutableListOf<String>()
 
             zip.getInputStream(opfEntry).use { stream ->
-                val parser = createXmlParser(stream)
-                var event = parser.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    if (event == XmlPullParser.START_TAG) {
-                        val tag = parser.name.substringAfter(':').lowercase()
-                        when (tag) {
-                            "title" -> {
-                                val text = safeNextText(parser).trim()
-                                if (title.isBlank() && text.isNotBlank()) title = text
+                val doc = parseXmlDocument(stream)
+                val elements = doc.getElementsByTagName("*")
+                for (i in 0 until elements.length) {
+                    val el = elements.item(i) as? Element ?: continue
+                    val tag = (el.localName ?: el.nodeName).substringAfter(':').lowercase()
+                    when (tag) {
+                        "title" -> {
+                            val text = el.textContent.orEmpty().trim()
+                            if (title.isBlank() && text.isNotBlank()) title = text
+                        }
+                        "creator" -> {
+                            val text = el.textContent.orEmpty().trim()
+                            if (author.isBlank() && text.isNotBlank()) author = text
+                        }
+                        "meta" -> {
+                            val nameAttr = el.getAttribute("name")
+                            val contentAttr = el.getAttribute("content")
+                            if (nameAttr.equals("cover", ignoreCase = true) && contentAttr.isNotBlank()) {
+                                coverMetaId = contentAttr.trim()
                             }
-                            "creator" -> {
-                                val text = safeNextText(parser).trim()
-                                if (author.isBlank() && text.isNotBlank()) author = text
-                            }
-                            "meta" -> {
-                                val nameAttr = parser.getAttributeValue(null, "name")
-                                val contentAttr = parser.getAttributeValue(null, "content")
-                                if (nameAttr.equals("cover", ignoreCase = true) && !contentAttr.isNullOrBlank()) {
-                                    coverMetaId = contentAttr.trim()
-                                }
-                            }
-                            "item" -> {
-                                val id = parser.getAttributeValue(null, "id").orEmpty()
-                                val href = parser.getAttributeValue(null, "href").orEmpty()
-                                val mediaType = parser.getAttributeValue(null, "media-type").orEmpty()
-                                val properties = parser.getAttributeValue(null, "properties").orEmpty()
-                                if (id.isNotBlank() && href.isNotBlank()) {
-                                    manifest[id] = ManifestItem(id, href, mediaType, properties)
-                                    if (mediaType.equals("application/x-dtbncx+xml", ignoreCase = true)) {
-                                        ncxHref = href
-                                    }
-                                }
-                            }
-                            "itemref" -> {
-                                val idref = parser.getAttributeValue(null, "idref").orEmpty()
-                                val linear = parser.getAttributeValue(null, "linear")
-                                if (idref.isNotBlank() && !linear.equals("no", ignoreCase = true)) {
-                                    spineIds.add(idref)
+                        }
+                        "item" -> {
+                            val id = el.getAttribute("id").orEmpty()
+                            val href = el.getAttribute("href").orEmpty()
+                            val mediaType = el.getAttribute("media-type").orEmpty()
+                            val properties = el.getAttribute("properties").orEmpty()
+                            if (id.isNotBlank() && href.isNotBlank()) {
+                                manifest[id] = ManifestItem(id, href, mediaType, properties)
+                                if (mediaType.equals("application/x-dtbncx+xml", ignoreCase = true)) {
+                                    ncxHref = href
                                 }
                             }
                         }
+                        "itemref" -> {
+                            val idref = el.getAttribute("idref").orEmpty()
+                            val linear = el.getAttribute("linear")
+                            if (idref.isNotBlank() && !linear.equals("no", ignoreCase = true)) {
+                                spineIds.add(idref)
+                            }
+                        }
                     }
-                    event = parser.next()
                 }
             }
 
@@ -200,15 +199,18 @@ class EpubDocumentParser {
     private fun findOpfPath(zip: ZipFile): String? {
         val containerEntry = findZipEntry(zip, "META-INF/container.xml")
         if (containerEntry != null) {
-            zip.getInputStream(containerEntry).use { stream ->
-                val parser = createXmlParser(stream)
-                var event = parser.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    if (event == XmlPullParser.START_TAG && parser.name.substringAfter(':') == "rootfile") {
-                        val fullPath = parser.getAttributeValue(null, "full-path")
-                        if (!fullPath.isNullOrBlank()) return fullPath
+            runCatching {
+                zip.getInputStream(containerEntry).use { stream ->
+                    val doc = parseXmlDocument(stream)
+                    val elements = doc.getElementsByTagName("*")
+                    for (i in 0 until elements.length) {
+                        val el = elements.item(i) as? Element ?: continue
+                        val tag = (el.localName ?: el.nodeName).substringAfter(':').lowercase()
+                        if (tag == "rootfile") {
+                            val fullPath = el.getAttribute("full-path")
+                            if (fullPath.isNotBlank()) return fullPath
+                        }
                     }
-                    event = parser.next()
                 }
             }
         }
@@ -225,35 +227,29 @@ class EpubDocumentParser {
         val result = mutableMapOf<String, String>()
         try {
             zip.getInputStream(entry).use { stream ->
-                val parser = createXmlParser(stream)
-                var currentLabel = ""
-                var inNavLabel = false
-                var event = parser.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    when (event) {
-                        XmlPullParser.START_TAG -> {
-                            val tag = parser.name.substringAfter(':').lowercase()
-                            when (tag) {
-                                "navlabel" -> inNavLabel = true
-                                "text" -> if (inNavLabel) {
-                                    currentLabel = safeNextText(parser).trim()
-                                }
-                                "content" -> {
-                                    val src = parser.getAttributeValue(null, "src").orEmpty()
-                                    val cleanSrc = normalizePathKey(src.substringBefore('#'))
-                                    if (cleanSrc.isNotBlank() && currentLabel.isNotBlank() && !result.containsKey(cleanSrc)) {
-                                        result[cleanSrc] = currentLabel
-                                    }
-                                }
+                val doc = parseXmlDocument(stream)
+                val elements = doc.getElementsByTagName("*")
+                for (i in 0 until elements.length) {
+                    val el = elements.item(i) as? Element ?: continue
+                    val tag = (el.localName ?: el.nodeName).substringAfter(':').lowercase()
+                    if (tag == "navpoint") {
+                        var label = ""
+                        var src = ""
+                        val children = el.getElementsByTagName("*")
+                        for (j in 0 until children.length) {
+                            val child = children.item(j) as? Element ?: continue
+                            val childTag = (child.localName ?: child.nodeName).substringAfter(':').lowercase()
+                            if (childTag == "text" && label.isBlank()) {
+                                label = child.textContent.orEmpty().trim()
+                            } else if (childTag == "content" && src.isBlank()) {
+                                src = child.getAttribute("src").orEmpty()
                             }
                         }
-                        XmlPullParser.END_TAG -> {
-                            if (parser.name.substringAfter(':').equals("navlabel", ignoreCase = true)) {
-                                inNavLabel = false
-                            }
+                        val cleanSrc = normalizePathKey(src.substringBefore('#'))
+                        if (cleanSrc.isNotBlank() && label.isNotBlank() && !result.containsKey(cleanSrc)) {
+                            result[cleanSrc] = label
                         }
                     }
-                    event = parser.next()
                 }
             }
         } catch (_: Exception) {
@@ -325,20 +321,13 @@ class EpubDocumentParser {
         return decoded.substringAfterLast('/').lowercase()
     }
 
-    private fun createXmlParser(stream: InputStream): XmlPullParser {
-        val factory = XmlPullParserFactory.newInstance().apply {
+    private fun parseXmlDocument(stream: InputStream): Document {
+        val factory = DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = true
+            isExpandEntityReferences = false
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
         }
-        return factory.newPullParser().apply {
-            setInput(stream, null)
-        }
-    }
-
-    private fun safeNextText(parser: XmlPullParser): String {
-        return try {
-            parser.nextText().orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
+        return factory.newDocumentBuilder().parse(stream)
     }
 }

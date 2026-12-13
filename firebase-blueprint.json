@@ -1,0 +1,248 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile metadata for an authenticated Sonos PDF listener.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the profile owner."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in the account sync panel."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Optional verified Google account email (owner-only read)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on profile creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on every update."
+        }
+      },
+      "required": ["userId", "displayName", "createdAt", "updatedAt"]
+    },
+    "CloudBook": {
+      "title": "CloudBook",
+      "description": "Cloud-synced book metadata and reading/listening progress for a user's Sonos PDF library.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the book owner."
+        },
+        "title": {
+          "type": "string",
+          "description": "Book or study document title."
+        },
+        "author": {
+          "type": "string",
+          "description": "Document author name."
+        },
+        "format": {
+          "type": "string",
+          "enum": ["PDF", "EPUB", "MOBI"],
+          "description": "Source document format."
+        },
+        "totalWords": {
+          "type": "integer",
+          "description": "Total extracted study word count."
+        },
+        "estimatedDurationSec": {
+          "type": "integer",
+          "description": "Estimated audiobook narration duration in seconds."
+        },
+        "chapterCount": {
+          "type": "integer",
+          "description": "Number of chapters in the document."
+        },
+        "currentChapterIndex": {
+          "type": "integer",
+          "description": "Zero-based active chapter index."
+        },
+        "currentParagraphIndex": {
+          "type": "integer",
+          "description": "Zero-based active paragraph index."
+        },
+        "currentAudioPositionMs": {
+          "type": "integer",
+          "description": "Current audio playback position in milliseconds."
+        },
+        "headersFootersRemoved": {
+          "type": "integer",
+          "description": "Count of headers and footers stripped during cleanup."
+        },
+        "pageNumbersRemoved": {
+          "type": "integer",
+          "description": "Count of page numbers stripped during cleanup."
+        },
+        "watermarksRemoved": {
+          "type": "integer",
+          "description": "Count of watermarks stripped during cleanup."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on update."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "author",
+        "format",
+        "totalWords",
+        "estimatedDurationSec",
+        "chapterCount",
+        "currentChapterIndex",
+        "currentParagraphIndex",
+        "currentAudioPositionMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudBookmark": {
+      "title": "CloudBookmark",
+      "description": "Cloud-synced study bookmark and note saved during reading or listening.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the bookmark owner."
+        },
+        "bookTitle": {
+          "type": "string",
+          "description": "Title of the book containing the bookmark."
+        },
+        "chapterIndex": {
+          "type": "integer",
+          "description": "Zero-based chapter index."
+        },
+        "chapterTitle": {
+          "type": "string",
+          "description": "Chapter heading where the bookmark was created."
+        },
+        "paragraphIndex": {
+          "type": "integer",
+          "description": "Zero-based paragraph index."
+        },
+        "positionMs": {
+          "type": "integer",
+          "description": "Playback timestamp in milliseconds."
+        },
+        "excerpt": {
+          "type": "string",
+          "description": "Short excerpt from the bookmarked passage."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional student note attached to the bookmark."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on update."
+        }
+      },
+      "required": [
+        "userId",
+        "bookTitle",
+        "chapterIndex",
+        "chapterTitle",
+        "paragraphIndex",
+        "positionMs",
+        "excerpt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudLessonBrief": {
+      "title": "CloudLessonBrief",
+      "description": "AI-generated audio lesson summary, key concepts, and review questions saved per chapter.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the brief owner."
+        },
+        "bookTitle": {
+          "type": "string",
+          "description": "Title of the source book."
+        },
+        "chapterTitle": {
+          "type": "string",
+          "description": "Title of the summarized chapter."
+        },
+        "listenSummary": {
+          "type": "string",
+          "description": "Spoken-friendly audio lesson summary."
+        },
+        "keyConcepts": {
+          "type": "array",
+          "description": "Key study takeaways for the chapter."
+        },
+        "quickReviewQuestions": {
+          "type": "array",
+          "description": "Self-check study questions for the chapter."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp() on update."
+        }
+      },
+      "required": [
+        "userId",
+        "bookTitle",
+        "chapterTitle",
+        "listenSummary",
+        "keyConcepts",
+        "quickReviewQuestions",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profile document isolated per authenticated Google user."
+    },
+    "/users/{userId}/books/{bookId}": {
+      "schema": { "$ref": "#/entities/CloudBook" },
+      "description": "User-scoped library entries and reading/listening progress synced across devices."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/CloudBookmark" },
+      "description": "User-scoped study bookmarks and notes synced in real time."
+    },
+    "/users/{userId}/lessonBriefs/{briefId}": {
+      "schema": { "$ref": "#/entities/CloudLessonBrief" },
+      "description": "User-scoped saved AI Audio Lesson Briefs for chapters."
+    }
+  }
+}
