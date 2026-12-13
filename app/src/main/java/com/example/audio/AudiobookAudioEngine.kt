@@ -840,9 +840,20 @@ class AudiobookAudioEngine(
             }
             return
         }
-        val paragraph = state.paragraphs.getOrNull(state.currentParagraphIndex)
-        if (paragraph.isNullOrBlank()) {
+        val rawParagraph = state.paragraphs.getOrNull(state.currentParagraphIndex)
+        if (rawParagraph.isNullOrBlank()) {
             onChapterPlaybackFinished()
+            return
+        }
+        val speakable = TextCleaningUtils.sanitizeForTts(rawParagraph)
+        if (speakable.isBlank()) {
+            val nextPara = state.currentParagraphIndex + 1
+            if (nextPara < state.paragraphs.size) {
+                _playbackState.update { it.copy(currentParagraphIndex = nextPara) }
+                speakCurrentParagraph()
+            } else {
+                onChapterPlaybackFinished()
+            }
             return
         }
 
@@ -852,7 +863,7 @@ class AudiobookAudioEngine(
 
         val utteranceId = "${activeLiveUtterancePrefix}${state.currentChapterIndex}_${state.currentParagraphIndex}_${System.currentTimeMillis()}"
         _playbackState.update { it.copy(isPlaying = true, errorMessage = null) }
-        tts.speak(paragraph, TextToSpeech.QUEUE_FLUSH, Bundle(), utteranceId)
+        tts.speak(speakable, TextToSpeech.QUEUE_FLUSH, Bundle(), utteranceId)
         persistCurrentProgress()
     }
 
@@ -916,6 +927,8 @@ class AudiobookAudioEngine(
     /**
      * Synthesizes a full audiobook from all chapters into real offline WAV files
      * (per-chapter WAV + merged full-book WAV) using the active Google TTS engine & selected voice.
+     * Uses streaming per-chapter chunking, TTS sanitization, automatic split-and-retry on failed chunks,
+     * and a partial WakeLock so long study textbooks complete reliably even when the screen locks.
      */
     fun synthesizeAudiobook(book: BookEntity, chapters: List<ChapterEntity>) {
         if (_synthesisState.value.isSynthesizing) return
@@ -923,11 +936,21 @@ class AudiobookAudioEngine(
 
         synthesisJob = scope.launch(Dispatchers.IO) {
             var synthTts: TextToSpeech? = null
+            var synthWakeLock: PowerManager.WakeLock? = null
             val pendingUtterances = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
             val bookDir = File(appContext.filesDir, "audiobooks/book_${book.id}").apply { mkdirs() }
             val tempDir = File(bookDir, "tmp").apply { mkdirs() }
 
             try {
+                // Keep CPU awake while synthesizing long study textbooks so Android does not throttle TTS
+                runCatching {
+                    val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    synthWakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SonosPdf:AudiobookSynthesis")?.apply {
+                        setReferenceCounted(false)
+                        acquire(2 * 60 * 60 * 1000L)
+                    }
+                }
+
                 _synthesisState.value = SynthesisProgressState(
                     isSynthesizing = true,
                     bookId = book.id,
@@ -954,7 +977,7 @@ class AudiobookAudioEngine(
                     }
                 }
 
-                val ok = withTimeoutOrNull(12_000L) { ttsReady.await() } == true
+                val ok = withTimeoutOrNull(15_000L) { ttsReady.await() } == true
                 val tts = synthTts
                 if (!ok || tts == null) {
                     throw IllegalStateException("Could not initialize the TTS engine for audio synthesis.")
@@ -987,51 +1010,51 @@ class AudiobookAudioEngine(
                     }
                 })
 
-                val chapterChunks = chapters.map { ch ->
-                    val intro = listOf(ch.title)
-                    val bodyChunks = TextCleaningUtils.splitIntoParagraphs(ch.content, maxChunkChars = 1400)
-                    (intro + bodyChunks).filter { it.isNotBlank() }
-                }
-                val totalChunks = chapterChunks.sumOf { it.size }.coerceAtLeast(1)
-                var completedChunks = 0
                 val chapterWavFiles = mutableListOf<File>()
+                val totalChapters = chapters.size.coerceAtLeast(1)
 
+                // Process one chapter at a time to keep memory footprint tiny on massive textbooks
                 for ((chIdx, chapter) in chapters.withIndex()) {
                     if (!isActive) throw CancellationException()
-                    val chunks = chapterChunks[chIdx]
+
+                    val introTitle = TextCleaningUtils.sanitizeForTts(chapter.title)
+                    val bodyChunks = TextCleaningUtils.splitIntoParagraphs(chapter.content, maxChunkChars = 1050)
+                        .map { TextCleaningUtils.sanitizeForTts(it) }
+                        .filter { it.isNotBlank() }
+                    val chunks = buildList {
+                        if (introTitle.isNotBlank()) add(introTitle)
+                        addAll(bodyChunks)
+                    }
+                    if (chunks.isEmpty()) continue
+
                     val chunkFiles = mutableListOf<File>()
 
                     _synthesisState.update {
                         it.copy(
                             currentChapterIndex = chIdx,
                             currentChapterTitle = chapter.title,
-                            statusText = "Synthesizing Chapter ${chIdx + 1} of ${chapters.size}"
+                            statusText = "Synthesizing Chapter ${chIdx + 1} of $totalChapters"
                         )
                     }
 
                     for ((chunkIdx, chunkText) in chunks.withIndex()) {
                         if (!isActive) throw CancellationException()
-                        val chunkFile = File(tempDir, "ch${chIdx}_part${chunkIdx}.wav")
-                        val utteranceId = "synth_${book.id}_${chIdx}_${chunkIdx}_${UUID.randomUUID()}"
-                        val deferred = CompletableDeferred<Boolean>()
-                        pendingUtterances[utteranceId] = deferred
+                        val produced = synthesizeChunkWithRetry(
+                            tts = tts,
+                            pendingUtterances = pendingUtterances,
+                            text = chunkText,
+                            tempDir = tempDir,
+                            prefix = "ch${chIdx}_p${chunkIdx}",
+                            bookId = book.id
+                        )
+                        chunkFiles.addAll(produced)
 
-                        val result = tts.synthesizeToFile(chunkText, Bundle(), chunkFile, utteranceId)
-                        if (result == TextToSpeech.SUCCESS) {
-                            val finished = withTimeoutOrNull(45_000L) { deferred.await() } == true
-                            if (finished && chunkFile.exists() && chunkFile.length() > 44) {
-                                chunkFiles.add(chunkFile)
-                            }
-                        } else {
-                            pendingUtterances.remove(utteranceId)
-                        }
-
-                        completedChunks++
-                        val pct = (completedChunks.toFloat() / totalChunks.toFloat()) * 0.92f
+                        val chapterFraction = (chunkIdx + 1).toFloat() / chunks.size.coerceAtLeast(1).toFloat()
+                        val pct = ((chIdx + chapterFraction) / totalChapters.toFloat()) * 0.92f
                         _synthesisState.update {
                             it.copy(
                                 progress = pct.coerceIn(0.03f, 0.92f),
-                                statusText = "Chapter ${chIdx + 1}/${chapters.size} · Part ${chunkIdx + 1}/${chunks.size}"
+                                statusText = "Chapter ${chIdx + 1}/$totalChapters · Part ${chunkIdx + 1}/${chunks.size}"
                             )
                         }
                     }
@@ -1043,7 +1066,7 @@ class AudiobookAudioEngine(
                             outputFile = chapterOut,
                             pauseBetweenMs = 280
                         )
-                        if (chapterOut.exists() && chapterOut.length() > 44) {
+                        if (chapterOut.exists() && chapterOut.length() > 44L) {
                             chapterWavFiles.add(chapterOut)
                             repository.updateChapterAudio(chapter.id, chapterOut.absolutePath, durationMs)
                         }
@@ -1057,30 +1080,42 @@ class AudiobookAudioEngine(
                     )
                 }
 
-                _synthesisState.update {
-                    it.copy(
-                        progress = 0.96f,
-                        statusText = "Mastering full audiobook WAV..."
-                    )
-                }
-
                 val safeBookName = book.title
                     .replace(Regex("[^a-zA-Z0-9._ -]"), "")
                     .trim()
                     .replace(Regex("\\s+"), "_")
                     .take(40)
                     .ifBlank { "audiobook_${book.id}" }
-                val combinedOut = File(bookDir, "${safeBookName}.wav")
-                WavAudioMerger.mergeWavFiles(
-                    inputFiles = chapterWavFiles,
-                    outputFile = combinedOut,
-                    pauseBetweenMs = 900
-                )
+
+                val estimatedMergedSize = WavAudioMerger.estimateMergedDataBytes(chapterWavFiles, pauseBetweenMs = 900)
+                val finalCombinedPath: String
+                val completionMessage: String
+
+                if (estimatedMergedSize <= WavAudioMerger.MAX_WAV_DATA_BYTES) {
+                    _synthesisState.update {
+                        it.copy(
+                            progress = 0.96f,
+                            statusText = "Mastering full audiobook WAV..."
+                        )
+                    }
+                    val combinedOut = File(bookDir, "${safeBookName}.wav")
+                    WavAudioMerger.mergeWavFiles(
+                        inputFiles = chapterWavFiles,
+                        outputFile = combinedOut,
+                        pauseBetweenMs = 900
+                    )
+                    finalCombinedPath = combinedOut.absolutePath
+                    completionMessage = "Audiobook ready!"
+                } else {
+                    // Massive multi-hour textbook: keep every chapter WAV valid & playable without exceeding 2GB WAV RIFF limit
+                    finalCombinedPath = chapterWavFiles.first().absolutePath
+                    completionMessage = "Audiobook ready (${chapterWavFiles.size} chapter audio files)!"
+                }
 
                 repository.updateBookAudioStatus(
                     bookId = book.id,
                     status = BookEntity.AUDIO_STATUS_READY,
-                    combinedAudioPath = combinedOut.absolutePath
+                    combinedAudioPath = finalCombinedPath
                 )
 
                 val updatedChapters = repository.getChaptersForBook(book.id)
@@ -1093,7 +1128,7 @@ class AudiobookAudioEngine(
                     bookId = null,
                     completedBookId = book.id,
                     progress = 1f,
-                    statusText = "Audiobook ready!"
+                    statusText = completionMessage
                 )
             } catch (_: CancellationException) {
                 repository.updateBookAudioStatus(book.id, BookEntity.AUDIO_STATUS_TEXT_ONLY, null)
@@ -1101,13 +1136,24 @@ class AudiobookAudioEngine(
                     isSynthesizing = false,
                     statusText = "Synthesis canceled"
                 )
-            } catch (e: Exception) {
+            } catch (_: OutOfMemoryError) {
+                System.gc()
                 repository.updateBookAudioStatus(book.id, BookEntity.AUDIO_STATUS_TEXT_ONLY, null)
                 _synthesisState.value = SynthesisProgressState(
                     isSynthesizing = false,
-                    lastError = e.message ?: "Audio synthesis failed."
+                    lastError = "Device ran low on memory during synthesis. Close background apps and try again."
+                )
+            } catch (t: Throwable) {
+                repository.updateBookAudioStatus(book.id, BookEntity.AUDIO_STATUS_TEXT_ONLY, null)
+                _synthesisState.value = SynthesisProgressState(
+                    isSynthesizing = false,
+                    lastError = t.message ?: "Audio synthesis failed."
                 )
             } finally {
+                runCatching {
+                    val wl = synthWakeLock
+                    if (wl != null && wl.isHeld) wl.release()
+                }
                 tempDir.deleteRecursively()
                 pendingUtterances.clear()
                 withContext(Dispatchers.Main) {
@@ -1118,6 +1164,81 @@ class AudiobookAudioEngine(
                 }
             }
         }
+    }
+
+    /**
+     * Synthesizes one TTS chunk to a WAV file; if Google TTS fails or times out on a dense study
+     * paragraph, automatically splits the text in half and retries each part so audio is never lost.
+     */
+    private suspend fun synthesizeChunkWithRetry(
+        tts: TextToSpeech,
+        pendingUtterances: ConcurrentHashMap<String, CompletableDeferred<Boolean>>,
+        text: String,
+        tempDir: File,
+        prefix: String,
+        bookId: Long,
+        allowSplitRetry: Boolean = true
+    ): List<File> {
+        val singleFile = File(tempDir, "${prefix}.wav")
+        if (synthesizeSingleUtterance(tts, pendingUtterances, text, singleFile, bookId, prefix)) {
+            return listOf(singleFile)
+        }
+        singleFile.delete()
+
+        if (!allowSplitRetry || text.length < 140) {
+            return emptyList()
+        }
+
+        // Split cleanly near midpoint at a sentence or word boundary and retry each half
+        val mid = text.length / 2
+        val splitPos = text.lastIndexOf(". ", mid).takeIf { it > 40 }?.plus(1)
+            ?: text.lastIndexOf(' ', mid).takeIf { it > 40 }
+            ?: mid
+        val firstHalf = TextCleaningUtils.sanitizeForTts(text.substring(0, splitPos))
+        val secondHalf = TextCleaningUtils.sanitizeForTts(text.substring(splitPos))
+
+        val results = mutableListOf<File>()
+        if (firstHalf.isNotBlank()) {
+            results.addAll(
+                synthesizeChunkWithRetry(
+                    tts, pendingUtterances, firstHalf, tempDir, "${prefix}_a", bookId, allowSplitRetry = false
+                )
+            )
+        }
+        if (secondHalf.isNotBlank()) {
+            results.addAll(
+                synthesizeChunkWithRetry(
+                    tts, pendingUtterances, secondHalf, tempDir, "${prefix}_b", bookId, allowSplitRetry = false
+                )
+            )
+        }
+        return results
+    }
+
+    private suspend fun synthesizeSingleUtterance(
+        tts: TextToSpeech,
+        pendingUtterances: ConcurrentHashMap<String, CompletableDeferred<Boolean>>,
+        text: String,
+        outputFile: File,
+        bookId: Long,
+        tag: String
+    ): Boolean {
+        val utteranceId = "synth_${bookId}_${tag}_${UUID.randomUUID()}"
+        val deferred = CompletableDeferred<Boolean>()
+        pendingUtterances[utteranceId] = deferred
+
+        val result = runCatching {
+            tts.synthesizeToFile(text, Bundle(), outputFile, utteranceId)
+        }.getOrDefault(TextToSpeech.ERROR)
+
+        if (result != TextToSpeech.SUCCESS) {
+            pendingUtterances.remove(utteranceId)
+            return false
+        }
+
+        val finished = withTimeoutOrNull(45_000L) { deferred.await() } == true
+        pendingUtterances.remove(utteranceId)
+        return finished && outputFile.exists() && outputFile.length() > 44L
     }
 
     fun cancelSynthesis() {

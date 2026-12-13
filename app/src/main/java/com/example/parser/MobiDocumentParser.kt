@@ -2,161 +2,223 @@ package com.example.parser
 
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.Charset
 
 /**
- * Pure-Kotlin binary parser for PalmDOC / MOBI (.mobi, .prc, .azw) ebooks.
- * Supports PalmDB header decoding, MOBI/EXTH metadata, embedded cover extraction,
- * trailing-byte stripping, and PalmDOC LZ77 decompression.
+ * Memory-safe streaming binary parser for PalmDOC / MOBI (.mobi, .prc, .azw) ebooks.
+ * Reads ONLY header, optional cover record, and text records via RandomAccessFile so large
+ * illustrated MOBI textbooks (50–300 MB of embedded images) never load the entire file into RAM.
  */
 class MobiDocumentParser {
 
-    fun parse(file: File, displayName: String, coverOutputFile: File, smartClean: Boolean = true): ParsedBook {
-        val bytes = file.readBytes()
-        if (bytes.size < 86) {
+    companion object {
+        private const val MAX_REC0_BYTES = 2 * 1024 * 1024
+        private const val MAX_COVER_BYTES = 5 * 1024 * 1024
+        private const val MAX_SINGLE_TEXT_RECORD_BYTES = 256 * 1024
+        private const val MAX_TOTAL_TEXT_BYTES = 40 * 1024 * 1024
+    }
+
+    fun parse(
+        file: File,
+        displayName: String,
+        coverOutputFile: File,
+        smartClean: Boolean = true,
+        onProgress: ((String) -> Unit)? = null
+    ): ParsedBook {
+        val fileLen = file.length()
+        if (fileLen < 86L) {
             throw IllegalArgumentException("This file is too small to be a valid MOBI ebook.")
         }
 
-        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
+        onProgress?.invoke("Reading MOBI header...")
 
-        // PalmDB 32-byte header name
-        val pdbName = String(bytes, 0, 32, Charsets.ISO_8859_1).substringBefore('\u0000').trim()
-        val numRecords = buffer.getShort(76).toInt() and 0xFFFF
-        if (numRecords < 2 || 78 + numRecords * 8 > bytes.size) {
-            throw IllegalArgumentException("Invalid MOBI record table structure.")
-        }
-
-        val recordOffsets = IntArray(numRecords)
-        for (i in 0 until numRecords) {
-            recordOffsets[i] = buffer.getInt(78 + i * 8)
-        }
-
-        val rec0Start = recordOffsets[0]
-        val rec0End = recordOffsets[1].coerceAtMost(bytes.size)
-        if (rec0Start < 0 || rec0End <= rec0Start + 16) {
-            throw IllegalArgumentException("Corrupted MOBI header record.")
-        }
-
-        val rec0 = bytes.copyOfRange(rec0Start, rec0End)
-        val rec0Buf = ByteBuffer.wrap(rec0).order(ByteOrder.BIG_ENDIAN)
-
-        // PalmDOC Header (first 16 bytes of Record 0)
-        val compression = rec0Buf.getShort(0).toInt() and 0xFFFF
-        val textRecordCount = rec0Buf.getShort(8).toInt() and 0xFFFF
-        val encryptionType = rec0Buf.getShort(12).toInt() and 0xFFFF
-
-        if (encryptionType != 0) {
-            throw IllegalArgumentException(
-                "This MOBI file is DRM-protected and cannot be converted to an audiobook."
-            )
-        }
-        if (compression != 1 && compression != 2) {
-            throw IllegalArgumentException(
-                "This MOBI uses HuffCDIC compression (type $compression), which is not supported. Try an uncompressed, PalmDOC MOBI, EPUB, or PDF."
-            )
-        }
-
-        // Parse MOBI Header if present ("MOBI" at offset 16)
+        var pdbName: String
         var title = ""
         var author = ""
         var charset: Charset = Charsets.UTF_8
-        var extraDataFlags = 0
-        var firstImageIndex = -1
-        var coverOffsetIndex = -1
+        var coverPath: String? = null
+        val fullMarkup: String
 
-        if (rec0.size >= 36 && String(rec0, 16, 4, Charsets.US_ASCII) == "MOBI") {
-            val mobiHeaderLength = rec0Buf.getInt(20)
-            val textEncoding = rec0Buf.getInt(28)
-            charset = if (textEncoding == 65001) Charsets.UTF_8 else Charset.forName("windows-1252")
+        RandomAccessFile(file, "r").use { raf ->
+            val headerBytes = ByteArray(78)
+            raf.readFully(headerBytes)
+            val headerBuf = ByteBuffer.wrap(headerBytes).order(ByteOrder.BIG_ENDIAN)
 
-            if (rec0.size >= 92) {
-                val fullNameOffset = rec0Buf.getInt(84)
-                val fullNameLength = rec0Buf.getInt(88)
-                if (fullNameOffset > 0 && fullNameLength > 0 && fullNameOffset + fullNameLength <= rec0.size) {
-                    title = String(rec0, fullNameOffset, fullNameLength, charset).trim()
+            pdbName = String(headerBytes, 0, 32, Charsets.ISO_8859_1).substringBefore('\u0000').trim()
+            val numRecords = headerBuf.getShort(76).toInt() and 0xFFFF
+            if (numRecords < 2 || 78L + numRecords.toLong() * 8L > fileLen) {
+                throw IllegalArgumentException("Invalid MOBI record table structure.")
+            }
+
+            // Read only the 8-byte record offset table
+            val tableBytes = ByteArray(numRecords * 8)
+            raf.readFully(tableBytes)
+            val tableBuf = ByteBuffer.wrap(tableBytes).order(ByteOrder.BIG_ENDIAN)
+            val recordOffsets = LongArray(numRecords)
+            for (i in 0 until numRecords) {
+                recordOffsets[i] = tableBuf.getInt(i * 8).toLong() and 0xFFFFFFFFL
+            }
+
+            val rec0Start = recordOffsets[0]
+            val rec0End = recordOffsets[1].coerceAtMost(fileLen)
+            val rec0Len = (rec0End - rec0Start).toInt()
+            if (rec0Start < 0L || rec0Len <= 16 || rec0Len > MAX_REC0_BYTES) {
+                throw IllegalArgumentException("Corrupted MOBI header record.")
+            }
+
+            val rec0 = ByteArray(rec0Len)
+            raf.seek(rec0Start)
+            raf.readFully(rec0)
+            val rec0Buf = ByteBuffer.wrap(rec0).order(ByteOrder.BIG_ENDIAN)
+
+            // PalmDOC Header (first 16 bytes of Record 0)
+            val compression = rec0Buf.getShort(0).toInt() and 0xFFFF
+            val textRecordCount = rec0Buf.getShort(8).toInt() and 0xFFFF
+            val encryptionType = rec0Buf.getShort(12).toInt() and 0xFFFF
+
+            if (encryptionType != 0) {
+                throw IllegalArgumentException(
+                    "This MOBI file is DRM-protected and cannot be converted to an audiobook."
+                )
+            }
+            if (compression != 1 && compression != 2) {
+                throw IllegalArgumentException(
+                    "This MOBI uses HuffCDIC compression (type $compression), which is not supported. Try an uncompressed, PalmDOC MOBI, EPUB, or PDF."
+                )
+            }
+
+            var extraDataFlags = 0
+            var firstImageIndex = -1
+            var coverOffsetIndex = -1
+
+            if (rec0.size >= 36 && String(rec0, 16, 4, Charsets.US_ASCII) == "MOBI") {
+                val mobiHeaderLength = rec0Buf.getInt(20)
+                val textEncoding = rec0Buf.getInt(28)
+                charset = if (textEncoding == 65001) Charsets.UTF_8 else Charset.forName("windows-1252")
+
+                if (rec0.size >= 92) {
+                    val fullNameOffset = rec0Buf.getInt(84)
+                    val fullNameLength = rec0Buf.getInt(88)
+                    if (fullNameOffset > 0 && fullNameLength > 0 && fullNameOffset + fullNameLength <= rec0.size) {
+                        title = String(rec0, fullNameOffset, fullNameLength, charset).trim()
+                    }
                 }
-            }
 
-            if (rec0.size >= 112) {
-                firstImageIndex = rec0Buf.getInt(108)
-            }
+                if (rec0.size >= 112) {
+                    firstImageIndex = rec0Buf.getInt(108)
+                }
 
-            if (mobiHeaderLength >= 228 && rec0.size >= 244) {
-                extraDataFlags = rec0Buf.getShort(242).toInt() and 0xFFFF
-            }
+                if (mobiHeaderLength >= 228 && rec0.size >= 244) {
+                    extraDataFlags = rec0Buf.getShort(242).toInt() and 0xFFFF
+                }
 
-            // Parse EXTH header if bit 6 (0x40) of EXTH flags (offset 128) is set
-            val exthFlags = if (rec0.size >= 132) rec0Buf.getInt(128) else 0
-            val exthStart = 16 + mobiHeaderLength
-            if ((exthFlags and 0x40) != 0 && exthStart + 12 <= rec0.size) {
-                if (String(rec0, exthStart, 4, Charsets.US_ASCII) == "EXTH") {
-                    val exthCount = rec0Buf.getInt(exthStart + 8)
-                    var pos = exthStart + 12
-                    for (i in 0 until exthCount) {
-                        if (pos + 8 > rec0.size) break
-                        val recordType = rec0Buf.getInt(pos)
-                        val recordLen = rec0Buf.getInt(pos + 4)
-                        val dataLen = recordLen - 8
-                        if (dataLen <= 0 || pos + recordLen > rec0.size) break
-                        val dataStart = pos + 8
-                        when (recordType) {
-                            100 -> if (author.isBlank()) {
-                                author = String(rec0, dataStart, dataLen, charset).trim()
+                val exthFlags = if (rec0.size >= 132) rec0Buf.getInt(128) else 0
+                val exthStart = 16 + mobiHeaderLength
+                if ((exthFlags and 0x40) != 0 && exthStart + 12 <= rec0.size) {
+                    if (String(rec0, exthStart, 4, Charsets.US_ASCII) == "EXTH") {
+                        val exthCount = rec0Buf.getInt(exthStart + 8)
+                        var pos = exthStart + 12
+                        for (i in 0 until exthCount) {
+                            if (pos + 8 > rec0.size) break
+                            val recordType = rec0Buf.getInt(pos)
+                            val recordLen = rec0Buf.getInt(pos + 4)
+                            val dataLen = recordLen - 8
+                            if (dataLen <= 0 || pos + recordLen > rec0.size) break
+                            val dataStart = pos + 8
+                            when (recordType) {
+                                100 -> if (author.isBlank()) {
+                                    author = String(rec0, dataStart, dataLen, charset).trim()
+                                }
+                                503 -> {
+                                    val updatedTitle = String(rec0, dataStart, dataLen, charset).trim()
+                                    if (updatedTitle.isNotBlank()) title = updatedTitle
+                                }
+                                201 -> if (dataLen >= 4) {
+                                    coverOffsetIndex = rec0Buf.getInt(dataStart)
+                                }
                             }
-                            503 -> {
-                                val updatedTitle = String(rec0, dataStart, dataLen, charset).trim()
-                                if (updatedTitle.isNotBlank()) title = updatedTitle
-                            }
-                            201 -> if (dataLen >= 4) {
-                                coverOffsetIndex = rec0Buf.getInt(dataStart)
-                            }
+                            pos += recordLen
                         }
-                        pos += recordLen
                     }
                 }
             }
-        }
 
-        // Extract cover image if valid
-        val coverPath = if (firstImageIndex > 0 && coverOffsetIndex >= 0) {
-            val coverRecordIdx = firstImageIndex + coverOffsetIndex
-            if (coverRecordIdx in 1 until numRecords) {
-                val start = recordOffsets[coverRecordIdx]
-                val end = if (coverRecordIdx + 1 < numRecords) recordOffsets[coverRecordIdx + 1] else bytes.size
-                if (start in 0 until end && end <= bytes.size) {
-                    saveCoverIfImage(bytes.copyOfRange(start, end), coverOutputFile)
-                } else null
-            } else null
-        } else null
-
-        // Decompress text records (1..textRecordCount)
-        val maxTextRecords = textRecordCount.coerceAtMost(numRecords - 1)
-        val rawTextBytes = ByteArrayOutputStream()
-        for (i in 1..maxTextRecords) {
-            val start = recordOffsets[i]
-            val end = if (i + 1 < numRecords) recordOffsets[i + 1] else bytes.size
-            if (start < 0 || end <= start || end > bytes.size) continue
-
-            val trimmedEnd = stripTrailingBytes(bytes, start, end, extraDataFlags)
-            if (trimmedEnd <= start) continue
-
-            if (compression == 1) {
-                rawTextBytes.write(bytes, start, trimmedEnd - start)
-            } else {
-                val decompressed = decompressPalmDoc(bytes, start, trimmedEnd)
-                rawTextBytes.write(decompressed)
+            // Stream ONLY the cover record (skipping all other embedded images)
+            if (firstImageIndex > 0 && coverOffsetIndex >= 0) {
+                val coverRecordIdx = firstImageIndex + coverOffsetIndex
+                if (coverRecordIdx in 1 until numRecords) {
+                    val start = recordOffsets[coverRecordIdx]
+                    val end = if (coverRecordIdx + 1 < numRecords) recordOffsets[coverRecordIdx + 1] else fileLen
+                    val len = end - start
+                    if (start >= 0L && len in 16L..MAX_COVER_BYTES.toLong() && end <= fileLen) {
+                        val coverBytes = ByteArray(len.toInt())
+                        raf.seek(start)
+                        raf.readFully(coverBytes)
+                        coverPath = saveCoverIfImage(coverBytes, coverOutputFile)
+                    }
+                }
             }
+
+            // Stream and decompress ONLY text records (1..textRecordCount)
+            val maxTextRecords = textRecordCount.coerceAtMost(numRecords - 1)
+            val rawTextBytes = ByteArrayOutputStream((maxTextRecords * 2048).coerceIn(4096, 1024 * 1024))
+            var recordBuf = ByteArray(8192)
+
+            for (i in 1..maxTextRecords) {
+                if (i == 1 || i == maxTextRecords || i % 100 == 0) {
+                    onProgress?.invoke("Decompressing text record $i of $maxTextRecords...")
+                }
+                if (rawTextBytes.size() >= MAX_TOTAL_TEXT_BYTES) break
+
+                val start = recordOffsets[i]
+                val end = if (i + 1 < numRecords) recordOffsets[i + 1] else fileLen
+                val lenLong = end - start
+                if (start < 0L || lenLong <= 0L || end > fileLen || lenLong > MAX_SINGLE_TEXT_RECORD_BYTES) continue
+
+                val recLen = lenLong.toInt()
+                if (recordBuf.size < recLen) {
+                    recordBuf = ByteArray(recLen)
+                }
+                raf.seek(start)
+                raf.readFully(recordBuf, 0, recLen)
+
+                val trimmedLen = stripTrailingBytes(recordBuf, 0, recLen, extraDataFlags)
+                if (trimmedLen <= 0) continue
+
+                if (compression == 1) {
+                    rawTextBytes.write(recordBuf, 0, trimmedLen)
+                } else {
+                    val decompressed = decompressPalmDoc(recordBuf, 0, trimmedLen)
+                    rawTextBytes.write(decompressed)
+                }
+            }
+
+            fullMarkup = String(rawTextBytes.toByteArray(), charset)
         }
 
-        val fullMarkup = String(rawTextBytes.toByteArray(), charset)
+        onProgress?.invoke("Cleaning watermarks & organizing chapters...")
         val rawChapters = splitMobiIntoChapters(fullMarkup)
-        val (chapters, cleanupStats) = if (smartClean) {
+        val (cleanedChapters, cleanupStats) = if (smartClean) {
             DocumentTextCleaner.cleanChapters(rawChapters)
         } else {
             rawChapters to CleanupStats()
         }
+
+        // Enforce safe bounded chapter sizes so Room never exceeds CursorWindow limits
+        val boundedChapters = mutableListOf<ParsedChapter>()
+        for (ch in cleanedChapters) {
+            boundedChapters.addAll(
+                TextCleaningUtils.splitOversizedChapter(
+                    title = ch.title,
+                    content = ch.content,
+                    startIndex = boundedChapters.size
+                )
+            )
+        }
+        val chapters = boundedChapters.mapIndexed { idx, ch -> ch.copy(index = idx) }
 
         if (chapters.isEmpty()) {
             throw IllegalArgumentException("Could not extract readable text from this MOBI file.")
@@ -175,7 +237,7 @@ class MobiDocumentParser {
             chapters = chapters,
             totalWords = totalWords,
             estimatedDurationSec = TextCleaningUtils.estimateDurationSeconds(totalWords),
-            fileSizeBytes = file.length(),
+            fileSizeBytes = fileLen,
             cleanupStats = cleanupStats
         )
     }
@@ -275,7 +337,6 @@ class MobiDocumentParser {
         val rawSections = if (pageBreakRegex.containsMatchIn(markup)) {
             markup.split(pageBreakRegex)
         } else {
-            // Try splitting on <h1> or <h2> headings
             val headingSplit = markup.split(Regex("(?=<h[12][^>]*>)", RegexOption.IGNORE_CASE))
             if (headingSplit.size >= 2) headingSplit else listOf(markup)
         }
@@ -288,53 +349,18 @@ class MobiDocumentParser {
             val words = TextCleaningUtils.countWords(cleanText)
             if (words < 8) continue
 
-            val headingTitle = headingRegex.find(section)?.groupValues?.get(1)?.let {
+            val headingTitle = headingRegex.find(section.take(4000))?.groupValues?.get(1)?.let {
                 TextCleaningUtils.htmlToCleanText(it).replace("\n", " ").trim()
             }?.takeIf { it.length in 2..72 }
 
-            // If a single section is very long (> 3500 words), split into readable parts
-            if (words > 3500 && rawSections.size == 1) {
-                val paragraphs = TextCleaningUtils.splitIntoParagraphs(cleanText, maxChunkChars = 1200)
-                val partBuilder = StringBuilder()
-                var partWords = 0
-                var partIndex = 1
-                for (para in paragraphs) {
-                    partBuilder.append(para).append("\n\n")
-                    partWords += TextCleaningUtils.countWords(para)
-                    if (partWords >= 1600) {
-                        chapters.add(
-                            ParsedChapter(
-                                index = chapters.size,
-                                title = "Part $partIndex",
-                                content = partBuilder.toString().trim(),
-                                wordCount = partWords
-                            )
-                        )
-                        partBuilder.clear()
-                        partWords = 0
-                        partIndex++
-                    }
-                }
-                if (partWords > 0) {
-                    chapters.add(
-                        ParsedChapter(
-                            index = chapters.size,
-                            title = "Part $partIndex",
-                            content = partBuilder.toString().trim(),
-                            wordCount = partWords
-                        )
-                    )
-                }
-            } else {
-                chapters.add(
-                    ParsedChapter(
-                        index = chapters.size,
-                        title = headingTitle ?: "Chapter ${chapters.size + 1}",
-                        content = cleanText,
-                        wordCount = words
-                    )
+            chapters.add(
+                ParsedChapter(
+                    index = chapters.size,
+                    title = headingTitle ?: "Chapter ${chapters.size + 1}",
+                    content = cleanText,
+                    wordCount = words
                 )
-            }
+            )
         }
         return chapters
     }
@@ -348,7 +374,7 @@ class MobiDocumentParser {
             outputFile.parentFile?.mkdirs()
             outputFile.writeBytes(bytes)
             outputFile.absolutePath
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }

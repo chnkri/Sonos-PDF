@@ -50,7 +50,10 @@ class AudiobookRepository(
                 wordCount = ch.wordCount
             )
         }
-        dao.insertChapters(chapterEntities)
+        // Batch inserts to keep SQLite transaction memory bounded on massive textbooks
+        chapterEntities.chunked(25).forEach { batch ->
+            dao.insertChapters(batch)
+        }
         bookId
     }
 

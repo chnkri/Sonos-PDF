@@ -18,13 +18,19 @@ class BookImportManager(private val context: Context) {
     private val epubParser = EpubDocumentParser()
     private val mobiParser = MobiDocumentParser()
 
-    suspend fun importFromUri(uri: Uri, smartClean: Boolean = true): ParsedBook = withContext(Dispatchers.IO) {
+    suspend fun importFromUri(
+        uri: Uri,
+        smartClean: Boolean = true,
+        onProgress: ((String) -> Unit)? = null
+    ): ParsedBook = withContext(Dispatchers.IO) {
+        cleanupStaleImportCaches()
         val displayName = resolveDisplayName(uri) ?: "imported_book"
         val tempFile = File(context.cacheDir, "import_${UUID.randomUUID()}_${displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")}")
         try {
+            onProgress?.invoke("Copying \"$displayName\" for processing...")
             context.contentResolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(tempFile).use { output ->
-                    input.copyTo(output)
+                    input.copyTo(output, bufferSize = 64 * 1024)
                 }
             } ?: throw IllegalArgumentException("Unable to open the selected document.")
 
@@ -32,31 +38,50 @@ class BookImportManager(private val context: Context) {
                 throw IllegalArgumentException("The selected file is empty.")
             }
 
-            parseFile(tempFile, displayName, smartClean)
+            parseFile(tempFile, displayName, smartClean, onProgress)
         } finally {
             tempFile.delete()
         }
     }
 
-    suspend fun importBuiltInSampleEpub(smartClean: Boolean = true): ParsedBook = withContext(Dispatchers.IO) {
+    suspend fun importBuiltInSampleEpub(
+        smartClean: Boolean = true,
+        onProgress: ((String) -> Unit)? = null
+    ): ParsedBook = withContext(Dispatchers.IO) {
         val sampleFile = File(context.cacheDir, "sample_around_the_world_in_80_days.epub")
         writeGenuineSampleEpub(sampleFile)
         try {
-            parseFile(sampleFile, "Around the World in Eighty Days.epub", smartClean)
+            parseFile(sampleFile, "Around the World in Eighty Days.epub", smartClean, onProgress)
         } finally {
             sampleFile.delete()
         }
     }
 
-    private fun parseFile(file: File, displayName: String, smartClean: Boolean): ParsedBook {
+    private fun cleanupStaleImportCaches() {
+        runCatching {
+            val cutoff = System.currentTimeMillis() - 60 * 60 * 1000L
+            context.cacheDir.listFiles()?.forEach { f ->
+                if ((f.name.startsWith("import_") || f.name.startsWith("pdfbox_scratch_")) && f.lastModified() < cutoff) {
+                    f.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    private fun parseFile(
+        file: File,
+        displayName: String,
+        smartClean: Boolean,
+        onProgress: ((String) -> Unit)?
+    ): ParsedBook {
         val format = detectFormat(file, displayName)
         val coverDir = File(context.filesDir, "covers").apply { mkdirs() }
         val coverOutput = File(coverDir, "cover_${UUID.randomUUID()}.jpg")
 
         val parsed = when (format) {
-            BookFormat.PDF -> pdfParser.parse(file, displayName, coverOutput, smartClean)
-            BookFormat.EPUB -> epubParser.parse(file, displayName, coverOutput, smartClean)
-            BookFormat.MOBI -> mobiParser.parse(file, displayName, coverOutput, smartClean)
+            BookFormat.PDF -> pdfParser.parse(file, displayName, coverOutput, smartClean, onProgress)
+            BookFormat.EPUB -> epubParser.parse(file, displayName, coverOutput, smartClean, onProgress)
+            BookFormat.MOBI -> mobiParser.parse(file, displayName, coverOutput, smartClean, onProgress)
         }
 
         // Remove empty cover placeholder if no cover was written

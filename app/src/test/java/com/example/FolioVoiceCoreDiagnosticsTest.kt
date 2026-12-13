@@ -270,6 +270,112 @@ class FolioVoiceCoreDiagnosticsTest {
         }
     }
 
+    @Test
+    fun studyModeCleanupStripsEmbeddedInlineWatermarksVerticalWatermarksAndAcademicClutter() {
+        val rawPages = listOf(
+            """
+            ORGANIC CHEMISTRY — LECTURE NOTES
+            S
+            T
+            U
+            D
+            O
+            C
+            U
+            1.2 Reaction Kinetics ....................... 14
+            Thermodynamics governs www.studocu.com heat and electro-
+            magnetism in chemical systems [1, 2] (Fig. 3.2).
+            Fig. 3.2:
+            ----------------------------
+            lOMoARcPSD|9948123
+            Join our Telegram: t.me/StudyNotesOfficial
+            Mob: +91 9876543210
+            Downloaded by Rahul (rahul@university.edu)
+            Page 1 of 42
+            """.trimIndent(),
+            """
+            ORGANIC CHEMISTRY — LECTURE NOTES
+            D
+            R
+            A
+            F
+            T
+            Catalysts lower the activation energy barrier [4–7] without being consumed. Scanned with CamScanner
+            DOI: 10.1000/xyz123
+            ISBN 978-3-16-148410-0
+            © 2026 Springer Nature
+            Page 2 of 42
+            """.trimIndent(),
+            """
+            ORGANIC CHEMISTRY — LECTURE NOTES
+            Enzyme speciﬁcity depends on the three-dimensional active site conformation.
+            Downloaded by Priya (priya@college.edu)
+            Page 3 of 42
+            """.trimIndent()
+        )
+
+        val result = DocumentTextCleaner.cleanPdfPages(rawPages, rotatedWatermarksSkipped = 3)
+        val combined = result.cleanedPages.joinToString("\n\n")
+
+        // Real study prose preserved and healed
+        assertTrue(combined.contains("Thermodynamics governs heat and electromagnetism in chemical systems."))
+        assertTrue(combined.contains("Catalysts lower the activation energy barrier without being consumed."))
+        assertTrue(combined.contains("Enzyme specificity depends on the three-dimensional active site conformation."))
+
+        // Embedded watermarks, vertical stacks, TOC leaders, citations, URLs, emails, coaching footers stripped
+        assertFalse(combined.contains("ORGANIC CHEMISTRY"))
+        assertFalse(combined.contains("studocu", ignoreCase = true))
+        assertFalse(combined.contains("lOMoARcPSD"))
+        assertFalse(combined.contains("Telegram", ignoreCase = true))
+        assertFalse(combined.contains("t.me/"))
+        assertFalse(combined.contains("9876543210"))
+        assertFalse(combined.contains("rahul@university.edu"))
+        assertFalse(combined.contains("CamScanner"))
+        assertFalse(combined.contains("Springer"))
+        assertFalse(combined.contains("ISBN"))
+        assertFalse(combined.contains("DOI:"))
+        assertFalse(combined.contains("[1, 2]"))
+        assertFalse(combined.contains("[4–7]"))
+        assertFalse(combined.contains("(Fig. 3.2)"))
+        assertFalse(combined.contains("..............."))
+        assertFalse(combined.contains("Page 1 of 42"))
+        assertTrue(result.stats.watermarksRemoved >= 10)
+        assertTrue(result.stats.pageNumbersRemoved >= 3)
+    }
+
+    @Test
+    fun boundedChapterSplittingPreventsRoomCursorWindowOverflow() {
+        val hugeParagraph = "Cellular respiration converts biochemical energy from nutrients into adenosine triphosphate for cellular work. "
+        val hugeChapterText = (1..260).joinToString("\n\n") { idx ->
+            "Concept $idx: $hugeParagraph$hugeParagraph"
+        }
+        val parts = TextCleaningUtils.splitOversizedChapter(
+            title = "Unit 4: Molecular Biology",
+            content = hugeChapterText,
+            startIndex = 0
+        )
+
+        assertTrue("Expected oversized chapter to split into multiple bounded parts", parts.size >= 4)
+        parts.forEachIndexed { idx, part ->
+            assertEquals(idx, part.index)
+            assertTrue("Part exceeded MAX_CHAPTER_WORDS: ${part.wordCount}", part.wordCount <= TextCleaningUtils.MAX_CHAPTER_WORDS + 200)
+            assertTrue("Part exceeded MAX_CHAPTER_CHARS: ${part.content.length}", part.content.length <= TextCleaningUtils.MAX_CHAPTER_CHARS + 1200)
+            assertTrue(part.title.contains("Part ${idx + 1}/${parts.size}"))
+        }
+    }
+
+    @Test
+    fun sanitizeForTtsCleansSymbolsUrlsAndSkipsUnpronounceableNoise() {
+        val cleaned = TextCleaningUtils.sanitizeForTts("• Key point: visit https://example.com/notes — energy is conserved.....")
+        assertTrue(cleaned.contains("Key point"))
+        assertTrue(cleaned.contains("energy is conserved"))
+        assertFalse(cleaned.contains("https://"))
+        assertFalse(cleaned.contains("•"))
+        assertFalse(cleaned.contains("....."))
+
+        assertEquals("", TextCleaningUtils.sanitizeForTts("• ▪ ❖ ----- ====="))
+    }
+
     private fun writeSilentWav(file: File, sampleRate: Int, durationMs: Int) {
         val dataBytes = (sampleRate * durationMs / 1000) * 2
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {

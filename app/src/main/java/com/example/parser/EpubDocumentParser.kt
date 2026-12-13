@@ -9,6 +9,11 @@ import java.util.zip.ZipFile
 
 class EpubDocumentParser {
 
+    companion object {
+        private const val MAX_COVER_BYTES = 6L * 1024L * 1024L
+        private const val MAX_CHAPTER_HTML_CHARS = 4 * 1024 * 1024
+    }
+
     private data class ManifestItem(
         val id: String,
         val href: String,
@@ -16,8 +21,15 @@ class EpubDocumentParser {
         val properties: String
     )
 
-    fun parse(file: File, displayName: String, coverOutputFile: File, smartClean: Boolean = true): ParsedBook {
+    fun parse(
+        file: File,
+        displayName: String,
+        coverOutputFile: File,
+        smartClean: Boolean = true,
+        onProgress: ((String) -> Unit)? = null
+    ): ParsedBook {
         ZipFile(file).use { zip ->
+            onProgress?.invoke("Reading EPUB package...")
             val opfPath = findOpfPath(zip)
                 ?: throw IllegalArgumentException("Invalid EPUB file: missing container.xml or OPF package.")
             val opfDir = opfPath.substringBeforeLast('/', "")
@@ -96,7 +108,7 @@ class EpubDocumentParser {
             }
 
             // Extract chapters in spine order
-            val chapters = mutableListOf<ParsedChapter>()
+            val rawChapters = mutableListOf<ParsedChapter>()
             val spineItems = if (spineIds.isNotEmpty()) {
                 spineIds.mapNotNull { manifest[it] }
             } else {
@@ -107,10 +119,13 @@ class EpubDocumentParser {
                 }
             }
 
-            for (item in spineItems) {
+            for ((spineIdx, item) in spineItems.withIndex()) {
+                if (spineIdx == 0 || spineIdx == spineItems.lastIndex || spineIdx % 10 == 0) {
+                    onProgress?.invoke("Extracting chapter ${spineIdx + 1} of ${spineItems.size}...")
+                }
                 val fullPath = resolveRelativePath(opfDir, item.href)
                 val entry = findZipEntry(zip, fullPath) ?: continue
-                val rawHtml = zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val rawHtml = readBoundedText(zip.getInputStream(entry), MAX_CHAPTER_HTML_CHARS)
                 val cleanText = TextCleaningUtils.htmlToCleanText(rawHtml)
                 val wordCount = TextCleaningUtils.countWords(cleanText)
                 if (wordCount < 5) continue
@@ -118,11 +133,11 @@ class EpubDocumentParser {
                 val normalizedHref = normalizePathKey(item.href)
                 val chapterTitle = tocTitles[normalizedHref]
                     ?: extractHtmlHeading(rawHtml)
-                    ?: "Chapter ${chapters.size + 1}"
+                    ?: "Chapter ${rawChapters.size + 1}"
 
-                chapters.add(
+                rawChapters.add(
                     ParsedChapter(
-                        index = chapters.size,
+                        index = rawChapters.size,
                         title = chapterTitle.take(80),
                         content = cleanText,
                         wordCount = wordCount
@@ -130,11 +145,25 @@ class EpubDocumentParser {
                 )
             }
 
-            val (finalChapters, cleanupStats) = if (smartClean) {
-                DocumentTextCleaner.cleanChapters(chapters)
+            onProgress?.invoke("Cleaning watermarks & study clutter...")
+            val (cleanedChapters, cleanupStats) = if (smartClean) {
+                DocumentTextCleaner.cleanChapters(rawChapters)
             } else {
-                chapters to CleanupStats()
+                rawChapters to CleanupStats()
             }
+
+            // Enforce safe chapter bounds so oversized single-file EPUBs never trigger CursorWindow crashes
+            val bounded = mutableListOf<ParsedChapter>()
+            for (ch in cleanedChapters) {
+                bounded.addAll(
+                    TextCleaningUtils.splitOversizedChapter(
+                        title = ch.title,
+                        content = ch.content,
+                        startIndex = bounded.size
+                    )
+                )
+            }
+            val finalChapters = bounded.mapIndexed { idx, ch -> ch.copy(index = idx) }
 
             if (finalChapters.isEmpty()) {
                 throw IllegalArgumentException("Could not extract readable chapters from this EPUB file.")
@@ -155,6 +184,19 @@ class EpubDocumentParser {
         }
     }
 
+    private fun readBoundedText(stream: InputStream, maxChars: Int): String {
+        stream.bufferedReader(Charsets.UTF_8).use { reader ->
+            val sb = StringBuilder(8192)
+            val buf = CharArray(8192)
+            while (sb.length < maxChars) {
+                val read = reader.read(buf, 0, minOf(buf.size, maxChars - sb.length))
+                if (read <= 0) break
+                sb.append(buf, 0, read)
+            }
+            return sb.toString()
+        }
+    }
+
     private fun findOpfPath(zip: ZipFile): String? {
         val containerEntry = findZipEntry(zip, "META-INF/container.xml")
         if (containerEntry != null) {
@@ -170,7 +212,6 @@ class EpubDocumentParser {
                 }
             }
         }
-        // Fallback: search for any .opf file in archive
         val entries = zip.entries()
         while (entries.hasMoreElements()) {
             val e = entries.nextElement()
@@ -223,7 +264,7 @@ class EpubDocumentParser {
 
     private fun extractHtmlHeading(html: String): String? {
         val headingRegex = Regex("<h[1-3][^>]*>([\\s\\S]*?)</h[1-3]>", RegexOption.IGNORE_CASE)
-        val match = headingRegex.find(html) ?: return null
+        val match = headingRegex.find(html.take(4000)) ?: return null
         val cleaned = TextCleaningUtils.htmlToCleanText(match.groupValues[1])
             .replace("\n", " ")
             .trim()
@@ -232,15 +273,27 @@ class EpubDocumentParser {
 
     private fun extractCoverImage(zip: ZipFile, path: String, outputFile: File): String? {
         val entry = findZipEntry(zip, path) ?: return null
+        if (entry.size > MAX_COVER_BYTES) return null
         return try {
             outputFile.parentFile?.mkdirs()
             zip.getInputStream(entry).use { input ->
                 outputFile.outputStream().use { output ->
-                    input.copyTo(output)
+                    val buffer = ByteArray(16 * 1024)
+                    var copied = 0L
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        copied += read
+                        if (copied > MAX_COVER_BYTES) {
+                            outputFile.delete()
+                            return null
+                        }
+                        output.write(buffer, 0, read)
+                    }
                 }
             }
             if (outputFile.length() > 0) outputFile.absolutePath else null
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }

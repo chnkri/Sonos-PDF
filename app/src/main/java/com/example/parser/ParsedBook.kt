@@ -33,6 +33,10 @@ data class ParsedBook(
 )
 
 object TextCleaningUtils {
+    // Hard bounds per stored chapter to guarantee Room/SQLite never exceeds Android's 2 MB CursorWindow limit
+    const val MAX_CHAPTER_WORDS = 2000
+    const val MAX_CHAPTER_CHARS = 16_000
+
     private val scriptStyleRegex = Regex(
         pattern = "<(script|style|head|title)[^>]*>[\\s\\S]*?</\\1>",
         options = setOf(RegexOption.IGNORE_CASE)
@@ -44,15 +48,73 @@ object TextCleaningUtils {
     private val anyTagRegex = Regex("<[^>]+>")
     private val multiSpaceRegex = Regex("[ \\t\\x0B\\f\\r]+")
     private val multiNewlineRegex = Regex("\\n{3,}")
+    private val hyphenLineBreakRegex = Regex("([A-Za-z])-\\s*\\n\\s*([a-z])")
+    private val controlCharsRegex = Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]")
+    private val decorativeSymbolsRegex = Regex("[•▪▫■□●○◆◇❖➤➢➔►▸★☆✓✔✗✘※¶†‡▬▭▮▯▲△▼▽◄◁◊○◎◉◈]+")
+    private val repeatedPunctuationRegex = Regex("([._=~*\\-–—#|/\\\\])\\1{3,}")
+    private val inlineUrlRegex = Regex("\\b(?:https?://\\S+|www\\.[a-z0-9.-]+\\.[a-z]{2,}\\S*)", RegexOption.IGNORE_CASE)
+    private val speakableCharRegex = Regex("[\\p{L}\\p{N}]")
 
     fun htmlToCleanText(rawHtml: String): String {
-        val withoutScripts = scriptStyleRegex.replace(rawHtml, " ")
-        val withLineBreaks = blockTagRegex.replace(withoutScripts, "\n\n")
-        val withoutTags = anyTagRegex.replace(withLineBreaks, " ")
-        val decoded = runCatching {
-            Html.fromHtml(withoutTags, Html.FROM_HTML_MODE_LEGACY)?.toString()
-        }.getOrNull() ?: decodeBasicHtmlEntities(withoutTags)
+        if (rawHtml.isBlank()) return ""
+        // For huge HTML payloads, avoid slow regex backtracking and use linear tag stripping
+        val stripped = if (rawHtml.length > 250_000) {
+            stripHtmlLinear(rawHtml)
+        } else {
+            val withoutScripts = scriptStyleRegex.replace(rawHtml, " ")
+            val withLineBreaks = blockTagRegex.replace(withoutScripts, "\n\n")
+            anyTagRegex.replace(withLineBreaks, " ")
+        }
+
+        val decoded = if (stripped.length <= 150_000) {
+            runCatching {
+                Html.fromHtml(stripped, Html.FROM_HTML_MODE_LEGACY)?.toString()
+            }.getOrNull() ?: decodeBasicHtmlEntities(stripped)
+        } else {
+            decodeBasicHtmlEntities(stripped)
+        }
         return normalizePlainText(decoded)
+    }
+
+    /**
+     * Linear-time HTML tag stripper that cannot trigger regex StackOverflowError or catastrophic
+     * backtracking on massive single-file EPUB/MOBI chapters.
+     */
+    private fun stripHtmlLinear(html: String): String {
+        val sb = StringBuilder((html.length * 0.65).toInt().coerceAtLeast(256))
+        var i = 0
+        val n = html.length
+        while (i < n) {
+            val c = html[i]
+            if (c == '<') {
+                val close = html.indexOf('>', i + 1)
+                if (close == -1) break
+                val tagContent = html.substring(i + 1, close).trim().lowercase()
+                val tagName = tagContent.removePrefix("/").substringBefore(' ').substringBefore('/')
+                when {
+                    !tagContent.startsWith("/") && (tagName == "script" || tagName == "style" || tagName == "head") -> {
+                        val endTag = html.indexOf("</$tagName", close + 1, ignoreCase = true)
+                        if (endTag != -1) {
+                            val endClose = html.indexOf('>', endTag)
+                            i = if (endClose != -1) endClose + 1 else n
+                            continue
+                        }
+                    }
+                    tagName == "p" || tagName == "div" || tagName == "br" || tagName == "li" ||
+                        tagName == "tr" || tagName == "blockquote" || tagName == "section" ||
+                        tagName == "article" || tagName == "hr" ||
+                        (tagName.length == 2 && tagName[0] == 'h' && tagName[1] in '1'..'6') -> {
+                        sb.append("\n\n")
+                    }
+                    else -> sb.append(' ')
+                }
+                i = close + 1
+            } else {
+                sb.append(c)
+                i++
+            }
+        }
+        return sb.toString()
     }
 
     private fun decodeBasicHtmlEntities(input: String): String {
@@ -66,18 +128,35 @@ object TextCleaningUtils {
             .replace("&apos;", "'")
             .replace("&mdash;", "—")
             .replace("&ndash;", "–")
+            .replace("&hellip;", "...")
+            .replace("&rsquo;", "'")
+            .replace("&lsquo;", "'")
+            .replace("&rdquo;", "\"")
+            .replace("&ldquo;", "\"")
             .replace(Regex("&#(\\d+);")) { m ->
                 m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
             }
     }
 
     fun normalizePlainText(raw: String): String {
-        val normalized = raw
+        if (raw.isEmpty()) return ""
+        val normalized = controlCharsRegex.replace(raw, "")
             .replace("\r\n", "\n")
             .replace("\r", "\n")
             .replace("\u00A0", " ")
             .replace("\u200B", "")
-            .replace(Regex("-\\n([a-z])")) { match -> match.groupValues[1] }
+            .replace("\u200C", "")
+            .replace("\u200D", "")
+            .replace("\uFEFF", "")
+            .replace("\u00AD", "") // soft hyphen
+            .replace("\uFB00", "ff")
+            .replace("\uFB01", "fi")
+            .replace("\uFB02", "fl")
+            .replace("\uFB03", "ffi")
+            .replace("\uFB04", "ffl")
+            .replace("\uFB05", "ft")
+            .replace("\uFB06", "st")
+            .let { hyphenLineBreakRegex.replace(it) { match -> "${match.groupValues[1]}${match.groupValues[2]}" } }
 
         val cleanedLines = normalized
             .lines()
@@ -87,9 +166,124 @@ object TextCleaningUtils {
         return multiNewlineRegex.replace(joined, "\n\n").trim()
     }
 
+    /**
+     * Cleans a narration chunk right before passing it to Android / Google TextToSpeech so stray
+     * bullet symbols, broken OCR punctuation, or embedded URLs never interrupt speech or cause
+     * TTS synthesis errors.
+     */
+    fun sanitizeForTts(raw: String): String {
+        if (raw.isBlank()) return ""
+        var s = controlCharsRegex.replace(raw, " ")
+            .replace("\u00AD", "")
+            .replace("\u200B", "")
+            .replace("\uFEFF", "")
+            .replace("\uFB00", "ff")
+            .replace("\uFB01", "fi")
+            .replace("\uFB02", "fl")
+            .replace("\uFB03", "ffi")
+            .replace("\uFB04", "ffl")
+
+        s = inlineUrlRegex.replace(s, " ")
+        s = decorativeSymbolsRegex.replace(s, ", ")
+        s = repeatedPunctuationRegex.replace(s, " ")
+        s = multiSpaceRegex.replace(s, " ")
+            .replace(Regex("\\s+([,.;:!?])"), "$1")
+            .replace(Regex("([,;:])\\s*([,.;:!?])"), "$2")
+            .trim()
+            .trimStart(',', ';', ':', '-', '–', '—')
+            .trim()
+
+        return if (speakableCharRegex.containsMatchIn(s)) s else ""
+    }
+
+    /**
+     * Splits an oversized chapter into clean, bounded parts (<= [maxWords] words and <= [maxChars] chars)
+     * so large study textbooks never trigger SQLite CursorWindow crashes or lag during playback.
+     */
+    fun splitOversizedChapter(
+        title: String,
+        content: String,
+        startIndex: Int,
+        maxWords: Int = MAX_CHAPTER_WORDS,
+        maxChars: Int = MAX_CHAPTER_CHARS
+    ): List<ParsedChapter> {
+        val trimmed = content.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val words = countWords(trimmed)
+        if (words <= maxWords && trimmed.length <= maxChars) {
+            return listOf(
+                ParsedChapter(
+                    index = startIndex,
+                    title = title.take(88),
+                    content = trimmed,
+                    wordCount = words
+                )
+            )
+        }
+
+        val paragraphs = splitIntoParagraphs(trimmed, maxChunkChars = 1100)
+        val parts = mutableListOf<String>()
+        val builder = StringBuilder()
+        var currentWords = 0
+
+        for (para in paragraphs) {
+            val paraWords = countWords(para)
+            val exceedsWords = currentWords > 0 && currentWords + paraWords > maxWords
+            val exceedsChars = builder.isNotEmpty() && builder.length + para.length + 2 > maxChars
+            if (exceedsWords || exceedsChars) {
+                parts.add(builder.toString().trim())
+                builder.clear()
+                currentWords = 0
+            }
+            if (builder.isNotEmpty()) builder.append("\n\n")
+            builder.append(para)
+            currentWords += paraWords
+        }
+        if (builder.isNotEmpty()) {
+            parts.add(builder.toString().trim())
+        }
+
+        if (parts.size <= 1) {
+            val single = parts.firstOrNull().orEmpty()
+            return if (single.isBlank()) emptyList() else listOf(
+                ParsedChapter(
+                    index = startIndex,
+                    title = title.take(88),
+                    content = single,
+                    wordCount = countWords(single)
+                )
+            )
+        }
+
+        val baseTitle = title.take(72).trim().ifBlank { "Section" }
+        return parts.mapIndexedNotNull { partIdx, partContent ->
+            val partWordCount = countWords(partContent)
+            if (partWordCount == 0) {
+                null
+            } else {
+                ParsedChapter(
+                    index = startIndex + partIdx,
+                    title = "$baseTitle (Part ${partIdx + 1}/${parts.size})",
+                    content = partContent,
+                    wordCount = partWordCount
+                )
+            }
+        }
+    }
+
     fun countWords(text: String): Int {
         if (text.isBlank()) return 0
-        return text.trim().split(Regex("\\s+")).count { it.isNotBlank() }
+        var count = 0
+        var inWord = false
+        for (c in text) {
+            if (c.isWhitespace()) {
+                inWord = false
+            } else if (!inWord) {
+                inWord = true
+                count++
+            }
+        }
+        return count
     }
 
     /** Average clear audiobook narration speed is ~150 words per minute. */

@@ -88,24 +88,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _importState.value = ImportUiState(
                 isImporting = true,
-                statusMessage = "Extracting chapters & filtering headers, page numbers, and watermarks..."
+                statusMessage = "Preparing document & Study Smart Cleanup..."
             )
             try {
                 val smartClean = settings.value.smartCleanupEnabled
-                val parsed = importManager.importFromUri(uri, smartClean = smartClean)
+                val parsed = importManager.importFromUri(
+                    uri = uri,
+                    smartClean = smartClean,
+                    onProgress = { msg ->
+                        _importState.update { state ->
+                            if (state.isImporting) state.copy(statusMessage = msg) else state
+                        }
+                    }
+                )
+                _importState.update { it.copy(statusMessage = "Saving ${parsed.chapters.size} study chapters...") }
                 val bookId = repository.saveParsedBook(parsed)
                 val cleanedSummary = if (parsed.cleanupStats.totalRemoved > 0) {
-                    " · Cleaned ${parsed.cleanupStats.totalRemoved} headers/page #s/watermarks"
+                    " · Removed ${parsed.cleanupStats.totalRemoved} watermarks/headers/page #s"
                 } else ""
                 _importState.value = ImportUiState(
                     isImporting = false,
                     lastImportedBookId = bookId,
                     snackbarMessage = "Imported \"${parsed.title}\" (${parsed.chapters.size} chapters$cleanedSummary)"
                 )
-            } catch (e: Exception) {
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: OutOfMemoryError) {
+                System.gc()
                 _importState.value = ImportUiState(
                     isImporting = false,
-                    snackbarMessage = e.message ?: "Unable to import document."
+                    snackbarMessage = "This file is extremely large and ran low on memory. Try closing other apps or splitting the PDF into smaller volumes."
+                )
+            } catch (t: Throwable) {
+                _importState.value = ImportUiState(
+                    isImporting = false,
+                    snackbarMessage = t.message ?: "Unable to import document."
                 )
             }
         }
@@ -130,10 +147,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastImportedBookId = bookId,
                     snackbarMessage = "Imported \"${parsed.title}\"$cleanedSummary"
                 )
-            } catch (e: Exception) {
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
                 _importState.value = ImportUiState(
                     isImporting = false,
-                    snackbarMessage = e.message ?: "Unable to load sample EPUB."
+                    snackbarMessage = t.message ?: "Unable to load sample EPUB."
                 )
             }
         }
